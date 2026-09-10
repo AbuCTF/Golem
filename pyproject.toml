@@ -26,7 +26,7 @@ proxy = [
     "mitmproxy>=10.0",
 ]
 mcp = [
-    "mcp>=1.0",
+    "mcp>=1.0,<2",
 ]
 static = [
     "apkid",
