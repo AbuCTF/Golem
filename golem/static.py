@@ -46,6 +46,7 @@ class APKAnalysis:
     webview_bridges: list[str] = field(default_factory=list)
     native_libs: list[str] = field(default_factory=list)
     native_analysis: list[dict] = field(default_factory=list)
+    chain_hypotheses: list[dict] = field(default_factory=list)
     sdk_packages: list[str] = field(default_factory=list)
     application_flags: dict = field(default_factory=dict)
     review_signals: list[dict] = field(default_factory=list)
@@ -76,6 +77,7 @@ class APKAnalysis:
         lines.append(f"secrets: {len(self.secrets)}")
         lines.append(f"webview bridges: {len(self.webview_bridges)}")
         lines.append(f"native libs: {len(self.native_libs)}")
+        lines.append(f"chain hypotheses: {len(self.chain_hypotheses)}")
         lines.append(f"review signals: {len(self.review_signals)}")
         incomplete = [stage["name"] for stage in self.stages if stage["status"] != "ok"]
         if incomplete:
@@ -105,6 +107,7 @@ class APKAnalysis:
                     bool(item.get("dangerous_imports")) or item.get("nx_stack") is False
                     for item in self.native_analysis
                 ),
+                "chain_hypotheses": len(self.chain_hypotheses),
                 "review_signals": len(self.review_signals),
                 "source_files_scanned": self.source_files_scanned,
                 "first_party_review_signals": sum(
@@ -116,10 +119,12 @@ class APKAnalysis:
             "top_exported_components": self.exported_components[:limit],
             "top_deep_links": self.deep_links[:limit],
             "top_review_signals": self.review_signals[:limit],
+            "top_chain_hypotheses": self.chain_hypotheses[:limit],
             "truncated": {
                 "exported_components": len(self.exported_components) > limit,
                 "deep_links": len(self.deep_links) > limit,
                 "review_signals": len(self.review_signals) > limit,
+                "chain_hypotheses": len(self.chain_hypotheses) > limit,
             },
         }
 
@@ -203,6 +208,8 @@ async def analyze_apks(
         manifest = resource_dir / "AndroidManifest.xml"
         if manifest.exists():
             _parse_manifest(manifest, analysis)
+
+    _build_chain_hypotheses(analysis)
 
     report_path = out / "analysis.json"
     analysis.report_path = str(report_path)
@@ -423,12 +430,21 @@ _REVIEW_PATTERNS = [
     ("archive", "ZipInputStream", r"\b(?:ZipInputStream|ZipFile)\b", "medium", "Verify canonical-path containment for extracted entries."),
     ("serialization", "ObjectInputStream", r"\bObjectInputStream\b", "high", "Check whether serialized bytes cross a trust boundary."),
     ("webview", "JavascriptInterface", r"\baddJavascriptInterface\s*\(|@JavascriptInterface|Landroid/webkit/JavascriptInterface;", "high", "Map bridge methods to every URL the WebView can load."),
+    ("webview", "WebMessage listener", r"\baddWebMessageListener\s*\(", "high", "Resolve every allowed-origin rule and verify the receiver's origin before dispatch."),
+    ("webview", "wildcard WebMessage origin", r"(?:new\s+String\s*\[\s*\]\s*\{\s*[\"']\*[\"']|(?:singleton|setOf|asList)\s*\(\s*[\"']\*[\"']\s*\))", "high", "Confirm whether this wildcard reaches a WebMessage listener or privileged bridge."),
+    ("webview", "WebMessage channel", r"\b(?:createWebMessageChannel|postWebMessage|WebMessagePort)\b", "high", "Track which document receives each port and whether origin is revalidated before native dispatch."),
+    ("webview", "JavaScript injection", r"\bevaluateJavascript\s*\(", "medium", "Determine which document origin receives the injected object or bootstrap code."),
+    ("webview", "navigation callback", r"\bshouldOverrideUrlLoading\s*\(", "medium", "Prove the allowlist behavior for HTTP(S), redirects, intents, and custom schemes."),
+    ("webview", "page-finished callback", r"\bonPageFinished\s*\(", "medium", "Check whether privileged bridges or ports are delivered after untrusted navigation."),
+    ("webview", "embedded top-navigation capability", r"\ballow-top-navigation(?:-by-user-activation)?\b", "high", "Determine whether attacker-controlled embedded content can replace a privileged top-level WebView document."),
     ("webview", "JavaScript enabled", r"setJavaScriptEnabled\s*\(\s*true\s*\)", "medium", "Review navigation controls and bridge exposure."),
     ("webview", "universal file URL access", r"setAllowUniversalAccessFromFileURLs\s*\(\s*true\s*\)", "high", "Check file-origin content for network and local-file access."),
     ("tls", "hostname verifier", r"HostnameVerifier|setHostnameVerifier\s*\(", "medium", "Confirm hostname verification cannot be disabled in production."),
     ("tls", "custom trust manager", r"X509TrustManager|checkServerTrusted\s*\(", "medium", "Inspect production trust decisions and pinning fallbacks."),
     ("storage", "external file write", r"getExternalStorageDirectory|getExternalFilesDir|getExternalCacheDir", "medium", "Trace integrity-sensitive files stored outside internal storage."),
     ("database", "raw SQL", r"\b(?:rawQuery|execSQL)\s*\(", "medium", "Check whether untrusted values are concatenated into SQL."),
+    ("database", "cross-database SQLite", r"\b(?:ATTACH\s+DATABASE|openDatabase)\b", "high", "Trace attacker control over database paths and whether same-UID sensitive stores can be attached."),
+    ("hybrid-bridge", "native command dispatcher", r"\b(?:onMessageFromJavascript|execSqliteBatch|execSql)\b", "high", "Enumerate commands, caller-origin checks, argument schemas, and privileged sinks."),
     ("ipc", "Parcelable input", r"getParcelableExtra|getSerializableExtra", "medium", "Review exported component inputs and class-loader handling."),
     ("ipc", "URI permission grant", r"FLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION", "medium", "Verify the granted URI and recipient are constrained."),
     ("pending-intent", "mutable PendingIntent", r"FLAG_MUTABLE|PendingIntent\.get", "medium", "Review mutability, explicit targets, and attacker-controlled fill-in intents."),
@@ -483,7 +499,11 @@ def _scan_sources_python(source_dir: Path, analysis: APKAnalysis) -> None:
     endpoints: set[str] = set()
     signals: set[tuple[str, str, int]] = set()
     sdk_packages: set[str] = set()
-    code_files = [*source_dir.rglob("*.java"), *source_dir.rglob("*.smali")]
+    code_files = [
+        path
+        for suffix in ("*.java", "*.smali", "*.kt", "*.js", "*.html", "*.htm")
+        for path in source_dir.rglob(suffix)
+    ]
     analysis.source_files_scanned = len(code_files)
 
     for source_file in code_files:
@@ -572,7 +592,8 @@ async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None
     async def search(pattern: str, *, ignore_case: bool = False):
         command = [
             "rg", "--json", "--no-messages",
-            "--glob", "*.java", "--glob", "*.smali",
+            "--glob", "*.java", "--glob", "*.smali", "--glob", "*.kt",
+            "--glob", "*.js", "--glob", "*.html", "--glob", "*.htm",
             "--threads", "4", "--regexp", pattern,
         ]
         if ignore_case:
@@ -589,7 +610,11 @@ async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None
 
     files_result, secret_matches, endpoint_matches, review_matches = await asyncio.gather(
         run(
-            ["rg", "--files", "--glob", "*.java", "--glob", "*.smali", str(source_dir)],
+            [
+                "rg", "--files", "--glob", "*.java", "--glob", "*.smali",
+                "--glob", "*.kt", "--glob", "*.js", "--glob", "*.html",
+                "--glob", "*.htm", str(source_dir),
+            ],
             check=False,
             timeout=300,
         ),
@@ -714,6 +739,8 @@ def _classify_origin(relative: str, package_name: str | None) -> str:
     if not package_name:
         return "dependency"
     normalized = "/" + relative.replace("\\", "/").lstrip("/")
+    if "/apktool/assets/" in normalized or "/apktool/res/raw/" in normalized:
+        return "first-party"
     package_path = package_name.replace(".", "/")
     if f"/sources/{package_path}/" in normalized:
         return "first-party"
@@ -735,12 +762,76 @@ def _sort_review_signals(analysis: APKAnalysis) -> None:
     ))
 
 
+def _build_chain_hypotheses(analysis: APKAnalysis) -> None:
+    """Correlate review signals into parent hypotheses without claiming impact."""
+    by_name: dict[str, list[dict]] = {}
+    for signal in analysis.review_signals:
+        by_name.setdefault(signal["signal"], []).append(signal)
+
+    bridge_names = {
+        "JavascriptInterface",
+        "WebMessage listener",
+        "WebMessage channel",
+        "native command dispatcher",
+    }
+    navigation_names = {
+        "wildcard WebMessage origin",
+        "navigation callback",
+        "page-finished callback",
+        "JavaScript injection",
+        "embedded top-navigation capability",
+    }
+    sink_names = {
+        "raw SQL",
+        "cross-database SQLite",
+        "Runtime.exec",
+        "DexClassLoader",
+        "external file write",
+    }
+
+    bridges = [item for name in bridge_names for item in by_name.get(name, [])]
+    navigation = [item for name in navigation_names for item in by_name.get(name, [])]
+    sinks = [item for name in sink_names for item in by_name.get(name, [])]
+    if bridges and sinks:
+        stages = []
+        for label, candidates in (
+            ("content and navigation trust", navigation),
+            ("web-to-native bridge", bridges),
+            ("privileged sink", sinks),
+        ):
+            if not candidates:
+                continue
+            stages.append({
+                "stage": label,
+                "signals": sorted({item["signal"] for item in candidates}),
+                "evidence": [
+                    {"file": item["file"], "line": item["line"]}
+                    for item in candidates[:10]
+                ],
+            })
+        analysis.chain_hypotheses.append({
+            "id": "hybrid-webview-privileged-sink",
+            "title": "Untrusted WebView content may reach a privileged native sink",
+            "status": "unvalidated",
+            "priority": "high",
+            "stages": stages,
+            "required_validation": [
+                "Demonstrate a supported attacker-controlled content or navigation entry point.",
+                "Show that the same untrusted document receives the bridge or message port.",
+                "Trace controllable bridge arguments to the privileged sink.",
+                "Prove a concrete unauthorized postcondition and record the shortest parent chain.",
+            ],
+            "note": "Global signal correlation can cross unrelated call paths; this is a review hypothesis, not a vulnerability finding.",
+        })
+
+
 def _clear_source_scan_results(analysis: APKAnalysis) -> None:
     analysis.endpoints.clear()
     analysis.secrets.clear()
     analysis.webview_bridges.clear()
     analysis.sdk_packages.clear()
     analysis.review_signals.clear()
+    analysis.chain_hypotheses.clear()
     analysis.source_files_scanned = 0
 
 
@@ -1000,6 +1091,21 @@ def _write_review_guide(path: Path, analysis: APKAnalysis) -> None:
             )
     else:
         lines.append("- No packaged native libraries were found.")
+
+    lines.extend(["", "## Attack-chain hypotheses", ""])
+    if analysis.chain_hypotheses:
+        for hypothesis in analysis.chain_hypotheses:
+            lines.append(
+                f"- **{hypothesis['priority']}** `{hypothesis['title']}` "
+                f"({hypothesis['status']}). {hypothesis['note']}"
+            )
+            for stage in hypothesis["stages"]:
+                lines.append(
+                    f"  - {stage['stage']}: {', '.join(stage['signals'])}"
+                )
+            lines.append("  - Validate: " + " ".join(hypothesis["required_validation"]))
+    else:
+        lines.append("- No cross-boundary parent hypotheses were correlated.")
 
     dependencies = [
         item for item in analysis.review_signals

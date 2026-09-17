@@ -42,7 +42,8 @@ golem target com.example.app --workspace ./targets/com.example.app
 This resolves the current Play version, downloads and validates its base/split
 APK set with `gplaydl`, decompiles every DEX with JADX, decodes every base/split
 manifest and Smali tree with apktool, extracts unique native libraries, maps ELF
-hardening and JNI/unsafe-memory boundaries, and writes `target.json`,
+hardening and JNI/unsafe-memory boundaries, correlates unvalidated hybrid-app
+attack-chain hypotheses, and writes `target.json`,
 `analysis.json`, and a source-linked `review.md` queue. To install and launch in
 the same command:
 

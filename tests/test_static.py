@@ -7,7 +7,13 @@ from pathlib import Path
 from golem import static
 from golem.native import extract_native_libraries, parse_readelf
 from golem.runner import CommandResult
-from golem.static import APKAnalysis, _analyze_native_libs, _parse_manifest, _scan_sources
+from golem.static import (
+    APKAnalysis,
+    _analyze_native_libs,
+    _build_chain_hypotheses,
+    _parse_manifest,
+    _scan_sources,
+)
 
 
 def test_manifest_inventory_preserves_component_security_context(tmp_path):
@@ -111,6 +117,43 @@ def test_source_scan_keeps_smali_visibility_when_java_is_unavailable(tmp_path):
     assert runtime["origin"] == "first-party"
     assert runtime["file"].endswith("Runner.smali")
     assert "https://api.example.test/v2/run" in analysis.endpoints
+
+
+def test_hybrid_webview_signals_form_one_unvalidated_parent_hypothesis(tmp_path):
+    source = tmp_path / "jadx" / "sources" / "com" / "example" / "Hybrid.java"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        '''package com.example;
+class Hybrid {
+  void wire() {
+    addWebMessageListener("bridge", new String[]{"*"}, listener);
+    createWebMessageChannel();
+  }
+  boolean shouldOverrideUrlLoading(WebView view, String url) { return false; }
+  void onMessageFromJavascript(String message) { db.rawQuery(message, null); }
+}
+'''
+    )
+    asset = tmp_path / "apktool" / "assets" / "embed.html"
+    asset.parent.mkdir(parents=True)
+    asset.write_text('<iframe sandbox="allow-scripts allow-top-navigation-by-user-activation">')
+    analysis = APKAnalysis(apk_path="target.apk", package_name="com.example")
+
+    asyncio.run(_scan_sources(tmp_path, analysis))
+    _build_chain_hypotheses(analysis)
+
+    names = {signal["signal"] for signal in analysis.review_signals}
+    assert {
+        "WebMessage listener",
+        "wildcard WebMessage origin",
+        "WebMessage channel",
+        "navigation callback",
+        "native command dispatcher",
+        "raw SQL",
+        "embedded top-navigation capability",
+    } <= names
+    assert analysis.chain_hypotheses[0]["status"] == "unvalidated"
+    assert analysis.chain_hypotheses[0]["id"] == "hybrid-webview-privileged-sink"
 
 
 def test_manifest_without_decoded_sdk_values_preserves_base_metadata(tmp_path):

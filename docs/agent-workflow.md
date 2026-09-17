@@ -38,6 +38,12 @@ imports, and exported JNI symbols. `review.md` is a short queue of source
 locations and native boundaries that need human or agent validation. Pattern
 matches and missing mitigations are never vulnerability findings by themselves.
 
+`chain_hypotheses` correlates related entry, bridge, and sink signals into a
+parent review queue. Correlation may span unrelated call paths, so each item is
+explicitly unvalidated until the listed runtime requirements are demonstrated.
+Use `webview_dump` to observe document origins, origin rules, WebMessage ports,
+navigation decisions, JavaScript injection, and redacted SQLite operations.
+
 ## Select the correct ABI
 
 Golem's default AVD is x86_64, so Play acquisition defaults to x86_64. For an

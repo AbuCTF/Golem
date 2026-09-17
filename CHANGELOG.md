@@ -8,6 +8,9 @@
 - Added `readelf` readiness checks and cross-distribution setup support.
 - Expanded redacted secret candidates to cover generic embedded key material.
 - Added an explicit CLI, daemon, and MCP opt-in for legacy low-target-SDK APK installation.
+- Added hybrid WebView origin, navigation, message-channel, native-dispatch, embedded-content, and cross-database SQLite signals.
+- Added parent attack-chain hypotheses with explicit validation requirements instead of promoting global correlations as findings.
+- Expanded `webview_dump` runtime coverage for origin policies, message ports, and redacted SQLite operation evidence.
 
 ## v0.7.1
 
