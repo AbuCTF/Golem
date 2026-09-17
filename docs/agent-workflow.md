@@ -45,6 +45,11 @@ arm64 physical device, request arm64 explicitly. Installation stops before ADB
 when an APK set contains native libraries but has no ABI in common with the
 device.
 
+Modern Android versions may reject deliberately old lab APKs. For an authorized
+disposable test device, opt in explicitly with `golem install SESSION APK
+--bypass-low-target-sdk-block`. Golem never enables this compatibility bypass by
+default, and the MCP tool exposes the same explicit boolean.
+
 ## Establish a reproducible experiment
 
 ```bash

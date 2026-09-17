@@ -217,7 +217,12 @@ class Daemon:
 
     async def _rpc_app_install(self, params: dict) -> dict:
         session = await self._pool.get(params["name"], launch=True)
-        await session.app_install(params["apk"])
+        await session.app_install(
+            params["apk"],
+            bypass_low_target_sdk_block=params.get(
+                "bypass_low_target_sdk_block", False
+            ),
+        )
         return {"status": "installed"}
 
     async def _rpc_app_start(self, params: dict) -> dict:

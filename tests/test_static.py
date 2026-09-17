@@ -68,6 +68,7 @@ def test_source_scan_redacts_secrets_and_locates_execution_sinks(tmp_path):
         """package com.example;
 class Loader {
   String api_key = "abcdefghijklmnop123456";
+  String key = "This is the super secret key 123";
   String endpoint = "https://api.example.test/v1/jobs";
   void load(String path) { new DexClassLoader(path, null, null, null); }
   void run(String command) throws Exception { Runtime.getRuntime().exec(command); }
@@ -80,6 +81,7 @@ class Loader {
     assert analysis.source_files_scanned == 1
     assert analysis.endpoints == ["https://api.example.test/v1/jobs"]
     assert analysis.secrets[0]["preview"] != "abcdefghijklmnop123456"
+    assert {secret["type"] for secret in analysis.secrets} >= {"api_key", "key_material"}
     assert {signal["signal"] for signal in analysis.review_signals} >= {
         "DexClassLoader",
         "Runtime.exec",

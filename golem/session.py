@@ -229,7 +229,12 @@ class Session:
 
     # ── App lifecycle ──
 
-    async def app_install(self, apk_path: str | list[str]) -> dict:
+    async def app_install(
+        self,
+        apk_path: str | list[str],
+        *,
+        bypass_low_target_sdk_block: bool = False,
+    ) -> dict:
         """Install an APK set with ABI checks and actionable diagnostics."""
         self._require_active()
         from golem.acquire import inspect_apk
@@ -266,11 +271,15 @@ class Session:
                 context={"device_abis": device_abis, "apk_abis": packaged_abis},
             )
 
-        command = (
-            ["adb", "-s", self._serial, "install-multiple", "-r", *resolved]
-            if len(resolved) > 1
-            else ["adb", "-s", self._serial, "install", "-r", resolved[0]]
-        )
+        command = [
+            "adb",
+            "-s",
+            self._serial,
+            "install-multiple" if len(resolved) > 1 else "install",
+        ]
+        if bypass_low_target_sdk_block:
+            command.append("--bypass-low-target-sdk-block")
+        command.extend(["-r", *resolved])
         result = await run(command, check=False, timeout=300)
         combined = result.stdout + "\n" + result.stderr
         if result.returncode != 0 or "Failure [" in combined:
@@ -294,6 +303,7 @@ class Session:
             "device_abis": device_abis,
             "apk_abis": packaged_abis,
             "installed_paths": installed_paths,
+            "bypassed_low_target_sdk_block": bypass_low_target_sdk_block,
         }
         log.info("installed %d APK(s) on '%s'", len(resolved), self.name)
         return output
@@ -878,6 +888,7 @@ def _install_error(output: str, command: list[str], returncode: int) -> CommandE
         "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "The installed app has a different signing certificate; preserve evidence, then remove it explicitly if safe.",
         "INSTALL_FAILED_INSUFFICIENT_STORAGE": "Free emulator storage or create a fresh session.",
         "INSTALL_FAILED_USER_RESTRICTED": "Unlock the device and check package-install restrictions.",
+        "INSTALL_FAILED_DEPRECATED_SDK_VERSION": "For an authorized disposable legacy-app lab, retry with --bypass-low-target-sdk-block.",
     }
     hints = [hint for marker, hint in known.items() if marker in output]
     if not hints:

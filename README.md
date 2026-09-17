@@ -76,6 +76,7 @@ golem diff test-phone
 golem health test-phone
 golem shell test-phone "pm list packages -3"
 golem install test-phone target.apk
+golem install test-phone legacy.apk --bypass-low-target-sdk-block
 golem launch test-phone com.target.app
 golem app-info test-phone com.target.app
 golem logcat test-phone --package com.target.app --clear

@@ -6,6 +6,8 @@
 - Added unsafe native-memory imports, JNI exports, and Java native-boundary signals.
 - Grouped equivalent ABI variants into parent review candidates while retaining per-binary evidence.
 - Added `readelf` readiness checks and cross-distribution setup support.
+- Expanded redacted secret candidates to cover generic embedded key material.
+- Added an explicit CLI, daemon, and MCP opt-in for legacy low-target-SDK APK installation.
 
 ## v0.7.1
 

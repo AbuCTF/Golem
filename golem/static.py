@@ -386,6 +386,7 @@ async def _run_apkid(apk: Path, analysis: APKAnalysis) -> None:
 
 _SECRET_PATTERNS = [
     (r'(?:api[_-]?key|apikey)\s*[=:]\s*["\']([A-Za-z0-9_\-]{16,})["\']', "api_key"),
+    (r'(?:(?:String|byte\[\])\s+|(?:val|var)\s+)(?:key|encryptionKey|cryptoKey|aesKey|hmacKey|signingKey|privateKey)\s*=\s*["\']([^"\']{16,})["\']', "key_material"),
     (r'(?:secret|token|password|passwd|pwd)\s*[=:]\s*["\']([^\s"\']{8,})["\']', "secret"),
     (r'(?:aws_access_key_id|AKIA)[A-Z0-9]{16}', "aws_key"),
     (r'["\']AIza[0-9A-Za-z_-]{35}["\']', "google_api_key"),

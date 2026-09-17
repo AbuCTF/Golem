@@ -51,3 +51,9 @@ def test_mcp_advertises_complete_agent_workflow():
         ]
         is False
     )
+    assert (
+        by_name["golem_install"].inputSchema["properties"][
+            "bypass_low_target_sdk_block"
+        ]["default"]
+        is False
+    )

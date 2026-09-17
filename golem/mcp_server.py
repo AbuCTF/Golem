@@ -277,6 +277,11 @@ def create_mcp_server():
                     "properties": {
                         "session": {"type": "string"},
                         "apk": {"description": "APK path or list of paths for split APKs"},
+                        "bypass_low_target_sdk_block": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Explicitly allow a legacy APK on a disposable authorized test device.",
+                        },
                     },
                     "required": ["session", "apk"],
                 },
@@ -756,7 +761,12 @@ def create_mcp_server():
                 return [TextContent(type="text", text=out)]
 
             elif name == "golem_install":
-                result = await session.app_install(arguments["apk"])
+                result = await session.app_install(
+                    arguments["apk"],
+                    bypass_low_target_sdk_block=arguments.get(
+                        "bypass_low_target_sdk_block", False
+                    ),
+                )
                 return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif name == "golem_launch":

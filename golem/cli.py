@@ -160,6 +160,11 @@ def main():
     p = sub.add_parser("install")
     p.add_argument("name")
     p.add_argument("apk", nargs="+", help="APK file(s) — multiple for split APKs")
+    p.add_argument(
+        "--bypass-low-target-sdk-block",
+        action="store_true",
+        help="explicitly allow a legacy low-target-SDK APK on a disposable test device",
+    )
 
     # launch
     p = sub.add_parser("launch")
@@ -592,9 +597,15 @@ async def _run(args):
         elif cmd == "install":
             session = await pool.get(args.name, launch=True)
             if len(args.apk) > 1:
-                await session.app_install(args.apk)
+                await session.app_install(
+                    args.apk,
+                    bypass_low_target_sdk_block=args.bypass_low_target_sdk_block,
+                )
             else:
-                await session.app_install(args.apk[0])
+                await session.app_install(
+                    args.apk[0],
+                    bypass_low_target_sdk_block=args.bypass_low_target_sdk_block,
+                )
             print(f"installed {len(args.apk)} APK(s)")
 
         elif cmd == "launch":
