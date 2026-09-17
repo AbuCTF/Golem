@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import time
+
 import pytest
 
 from golem.errors import CommandError, GolemError
@@ -32,3 +35,28 @@ def test_legacy_install_failure_has_explicit_local_lab_recovery():
     assert isinstance(error, CommandError)
     assert error.code == "apk_install_failed"
     assert any("--bypass-low-target-sdk-block" in hint for hint in error.hints)
+
+
+def test_session_uses_the_same_policy_gate_for_direct_callers(tmp_path):
+    profile = tmp_path / "profile"
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1,
+        "name": "one package",
+        "mode": "enforce",
+        "expires_at": time.time() + 60,
+        "devices": ["emulator-5554"],
+        "packages": ["com.example.target"],
+        "hosts": [],
+        "uri_schemes": [],
+        "allowed_actions": ["app.*"],
+        "allowed_classes": ["local_write"],
+    }))
+    session = Session("target", object(), profile_dir=profile)
+    session._serial = "emulator-5554"
+    session.scope_apply(manifest)
+
+    session._authorize("app.start", "local_write", package="com.example.target")
+    with pytest.raises(GolemError) as failure:
+        session._authorize("app.start", "local_write", package="com.other.app")
+    assert failure.value.code == "policy_denied"

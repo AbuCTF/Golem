@@ -14,6 +14,8 @@
 - Added a persistent typed research graph shared by the CLI, Python sessions, and MCP.
 - Guarded primitive and finding promotion with proven experiments, existing evidence, explicit exploitability assertions, concrete impact, and confirmed scope.
 - Added a backward-compatible versioned runtime-event envelope to Frida output with stable IDs, target attribution, trace correlation, monotonic timing, and explicit redaction metadata.
+- Added opt-in machine-enforced scope manifests with expiry and device, package, host, URI-scheme, operation, and action-class boundaries.
+- Enforced configured scope policies inside consequential Session methods across CLI, Python, daemon, and MCP callers, with durable allow/deny audit events.
 
 ## v0.7.1
 

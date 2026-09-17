@@ -172,6 +172,25 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_scope_policy",
+                description="Apply, inspect, or preflight a machine-enforced scope policy. Once applied, consequential Session operations share this gate across CLI, Python, daemon, and MCP paths.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "action": {"type": "string", "enum": ["status", "apply", "preflight"]},
+                        "manifest": {"type": "string"},
+                        "operation": {"type": "string"},
+                        "classification": {"type": "string"},
+                        "device": {"type": "string"},
+                        "package": {"type": "string"},
+                        "uri": {"type": "string"},
+                        "host": {"type": "string"},
+                    },
+                    "required": ["session", "action"],
+                },
+            ),
+            Tool(
                 name="golem_job_status",
                 description="Read a long-running Golem job status, result, or structured failure without repeating the operation.",
                 inputSchema={
@@ -768,6 +787,35 @@ def create_mcp_server():
                     raise GolemError(
                         "research_action_invalid",
                         f"unknown research graph action: {action}",
+                    )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_scope_policy":
+                from pathlib import Path
+
+                from golem import config
+                from golem.policy import PolicyGate
+
+                gate = PolicyGate(config.PROFILES_DIR / arguments["session"])
+                action = arguments["action"]
+                if action == "status":
+                    payload = gate.status()
+                elif action == "apply":
+                    policy = gate.apply(Path(arguments.get("manifest", "")))
+                    payload = {"ok": True, "name": policy.name, **gate.status()}
+                elif action == "preflight":
+                    payload = gate.authorize(
+                        arguments.get("operation", ""),
+                        arguments.get("classification", ""),
+                        device=arguments.get("device"),
+                        package=arguments.get("package"),
+                        uri=arguments.get("uri"),
+                        host=arguments.get("host"),
+                    ).to_dict()
+                else:
+                    from golem.errors import GolemError
+                    raise GolemError(
+                        "policy_action_invalid", f"unknown scope policy action: {action}"
                     )
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 

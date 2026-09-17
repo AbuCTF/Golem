@@ -4,6 +4,11 @@ Golem is designed to keep an agent focused on the target rather than repairing
 its Android environment. Its machine-facing commands return JSON, absolute
 artifact paths, stable error codes, and recovery hints.
 
+Before consequential autonomous work, apply a short-lived machine-readable
+[scope policy](scope-policy.md). A configured policy is enforced inside Session
+methods, so CLI, Python, daemon, and MCP callers receive the same decision and
+durable audit record.
+
 ## Prepare a target
 
 ```bash
@@ -171,6 +176,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_target_prepare`
 - `golem_experiment`
 - `golem_research_graph`
+- `golem_scope_policy`
 
 Static and target tools return bounded summaries by default, including counts,
 top candidates, and absolute paths to the complete JSON artifacts. Set `full`

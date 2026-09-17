@@ -70,6 +70,7 @@ analysis:
   evidence        manage evidence items
   experiment      record hypotheses, actions, observations, and conclusions
   research        build an evidence-backed attack and finding graph
+  scope           apply or inspect a machine-enforced session scope policy
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -323,6 +324,16 @@ def main():
     p_research_summary = p_research.add_parser("summary")
     p_research_summary.add_argument("--json", action="store_true")
 
+    # scope policy
+    p = sub.add_parser("scope")
+    p.add_argument("name", help="session name")
+    p_scope = p.add_subparsers(dest="scope_cmd", required=True)
+    p_scope_status = p_scope.add_parser("status")
+    p_scope_status.add_argument("--json", action="store_true")
+    p_scope_apply = p_scope.add_parser("apply")
+    p_scope_apply.add_argument("manifest")
+    p_scope_apply.add_argument("--json", action="store_true")
+
     # persona
     p = sub.add_parser("persona")
     p.add_argument("seed", help="seed string for consistent identity")
@@ -563,6 +574,29 @@ async def _run(args):
                 f"{sum(summary['counts'].values())} nodes, {summary['edges']} edges, "
                 f"{summary['counts']['finding']} validated findings"
             ))
+        return
+
+    if args.command == "scope":
+        from pathlib import Path
+
+        from golem import config
+        from golem.policy import PolicyGate
+
+        gate = PolicyGate(config.PROFILES_DIR / args.name)
+        if args.scope_cmd == "apply":
+            policy = gate.apply(Path(args.manifest))
+            payload = {"ok": True, "name": policy.name, **gate.status()}
+        else:
+            payload = gate.status()
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif payload["configured"]:
+            print(
+                f"scope enforced: {payload['name']} "
+                f"(expired={payload['expired']}, path={payload['policy_path']})"
+            )
+        else:
+            print(f"scope not configured: {payload['warning']}")
         return
 
     if args.command == "pull":

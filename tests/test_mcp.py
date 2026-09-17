@@ -20,7 +20,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 44
+    assert len(tools) == len(by_name) == 45
 
     expected = {
         "golem_doctor",
@@ -36,6 +36,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_frida_processes",
         "golem_experiment",
         "golem_research_graph",
+        "golem_scope_policy",
     }
     assert expected <= by_name.keys()
     assert (

@@ -24,6 +24,7 @@ from golem.evidence import EvidenceStore
 from golem.experiments import ExperimentStore
 from golem.research import ResearchGraph
 from golem.observe import Element, format_elements, parse_hierarchy
+from golem.policy import PolicyGate
 from golem.runner import run
 
 log = logging.getLogger(__name__)
@@ -67,6 +68,7 @@ class Session:
         self._frida = None
         self._experiments: ExperimentStore | None = None
         self._research: ResearchGraph | None = None
+        self._policy = PolicyGate(self._profile_dir)
         self.tolerance_ms = self.DEFAULT_TOLERANCE_MS
 
     @property
@@ -106,6 +108,35 @@ class Session:
                 experiment_store=self.experiments,
             )
         return self._research
+
+    @property
+    def policy(self) -> PolicyGate:
+        return self._policy
+
+    def scope_apply(self, path: str | Path) -> dict:
+        policy = self.policy.apply(Path(path))
+        return {"ok": True, "name": policy.name, **self.policy.status()}
+
+    def scope_status(self) -> dict:
+        return self.policy.status()
+
+    def _authorize(
+        self,
+        action: str,
+        classification: str,
+        *,
+        package: str | None = None,
+        uri: str | None = None,
+        host: str | None = None,
+    ) -> None:
+        self.policy.authorize(
+            action,
+            classification,
+            device=self._serial,
+            package=package,
+            uri=uri,
+            host=host,
+        )
 
     async def health_check(self) -> dict:
         """Run a device health check and return the status as a dict."""
@@ -268,8 +299,14 @@ class Session:
                 f"split installation requires exactly one base APK; found {len(bases)}",
                 context={"apks": [item.to_dict() for item in artifacts]},
             )
+        package = (bases[0] if bases else artifacts[0]).package_name
+        self._authorize("app.install", "local_write", package=package)
 
-        abi_output = await self.shell("getprop ro.product.cpu.abilist")
+        abi_output = await self.shell(
+            "getprop ro.product.cpu.abilist",
+            _policy_classification="read",
+            _policy_action="device.read",
+        )
         device_abis = [abi.strip() for abi in abi_output.strip().split(",") if abi.strip()]
         packaged_abis = sorted({abi for item in artifacts for abi in item.native_abis})
         if packaged_abis and not set(packaged_abis).intersection(device_abis):
@@ -302,7 +339,11 @@ class Session:
             self._validate_package(package)
         installed_paths: list[str] = []
         if package:
-            installed = await self.shell(f"pm path {package}")
+            installed = await self.shell(
+                f"pm path {package}",
+                _policy_classification="read",
+                _policy_action="device.read",
+            )
             installed_paths = [
                 line.removeprefix("package:").strip()
                 for line in installed.splitlines()
@@ -324,6 +365,7 @@ class Session:
         """Launch an app. Returns screen_state after launch."""
         self._require_active()
         package = self._validate_package(package)
+        self._authorize("app.start", "local_write", package=package)
         if activity:
             self._d.app_start(package, activity)
         else:
@@ -334,20 +376,33 @@ class Session:
     async def app_stop(self, package: str) -> None:
         self._require_active()
         package = self._validate_package(package)
+        self._authorize("app.stop", "local_write", package=package)
         self._d.app_stop(package)
 
     async def app_clear(self, package: str) -> None:
         self._require_active()
         package = self._validate_package(package)
+        self._authorize("app.clear", "destructive", package=package)
         self._d.app_clear(package)
 
     async def app_runtime_info(self, package: str) -> dict:
         """Return bounded runtime facts needed before dynamic experiments."""
         self._require_active()
         package = self._validate_package(package)
-        paths = await self.shell(f"pm path {package}", check=False)
-        pid_text = await self.shell(f"pidof {package}", check=False)
-        flags = await self.shell(f"dumpsys package {package} | grep -E 'versionName=|versionCode=|userId=|pkgFlags='", check=False)
+        paths = await self.shell(
+            f"pm path {package}", check=False,
+            _policy_classification="read", _policy_action="device.read",
+        )
+        pid_text = await self.shell(
+            f"pidof {package}", check=False,
+            _policy_classification="read", _policy_action="device.read",
+        )
+        flags = await self.shell(
+            f"dumpsys package {package} | grep -E 'versionName=|versionCode=|userId=|pkgFlags='",
+            check=False,
+            _policy_classification="read",
+            _policy_action="device.read",
+        )
         return {
             "package": package,
             "installed": any(line.startswith("package:") for line in paths.splitlines()),
@@ -362,6 +417,7 @@ class Session:
         parsed = urlparse(uri)
         if not parsed.scheme or any(char in uri for char in ("\n", "\r", "\x00")):
             raise GolemError("invalid_uri", "a valid URI with a scheme is required")
+        self._authorize("uri.open", "local_write", uri=uri)
         from golem.runner import run
         result = await run(
             ["adb", "-s", self._serial, "shell", "am", "start", "-W", "-a",
@@ -425,6 +481,8 @@ class Session:
         already observed). After tapping, returns the new screen_state.
         """
         self._require_active()
+        current = self._d.app_current().get("package", "") or None
+        self._authorize("ui.tap", "local_write", package=current)
         if isinstance(target, Element):
             x, y = target.center
             await self._u2_retry(self._d.click, x, y)
@@ -474,10 +532,12 @@ class Session:
     async def type_text(self, text: str, *, clear: bool = False) -> None:
         """Type text into the currently focused element."""
         self._require_active()
+        current = self._d.app_current().get("package", "") or None
+        self._authorize("ui.type", "local_write", package=current)
         if clear:
             await self._u2_retry(self._d.clear_text)
         await self._u2_retry(self._d.send_keys, text)
-        self.context.record_action("type", text=text, clear=clear)
+        self.context.record_action("type", text_length=len(text), clear=clear)
 
     async def fill(self, target: int | str | Element, text: str) -> None:
         """Tap a field then type text into it."""
@@ -488,12 +548,16 @@ class Session:
     async def press(self, key: str) -> None:
         """Press a key: back, home, enter, recent, volume_up, volume_down, etc."""
         self._require_active()
+        current = self._d.app_current().get("package", "") or None
+        self._authorize("ui.press", "local_write", package=current)
         await self._u2_retry(self._d.press, key)
         self.context.record_action("press", key=key)
 
     async def swipe(self, direction: str = "up", *, scale: float = 0.6) -> None:
         """Swipe in a direction: up, down, left, right."""
         self._require_active()
+        current = self._d.app_current().get("package", "") or None
+        self._authorize("ui.swipe", "local_write", package=current)
         await self._u2_retry(self._d.swipe_ext, direction, scale=scale)
         self.context.record_action("swipe", direction=direction)
 
@@ -564,9 +628,18 @@ class Session:
 
     # ── Shell ──
 
-    async def shell(self, cmd: str, *, check: bool = True, timeout: float = 60) -> str:
+    async def shell(
+        self,
+        cmd: str,
+        *,
+        check: bool = True,
+        timeout: float = 60,
+        _policy_classification: str = "high_risk",
+        _policy_action: str = "device.shell",
+    ) -> str:
         """Run a shell command on the device."""
         self._require_active()
+        self._authorize(_policy_action, _policy_classification)
         from golem.runner import run
         result = await run(
             ["adb", "-s", self._serial, "shell", cmd],
@@ -590,7 +663,10 @@ class Session:
         command = ["adb", "-s", self._serial, "logcat", "-d", "-t", str(lines)]
         pids: list[int] = []
         if package:
-            pid_text = await self.shell(f"pidof {package}", check=False)
+            pid_text = await self.shell(
+                f"pidof {package}", check=False,
+                _policy_classification="read", _policy_action="device.read",
+            )
             pids = [int(pid) for pid in pid_text.split() if pid.isdigit()]
             if len(pids) == 1:
                 command.extend(["--pid", str(pids[0])])
@@ -611,6 +687,10 @@ class Session:
         self._require_active()
         if action not in {"save", "load"}:
             raise GolemError("invalid_checkpoint_action", "checkpoint action must be save or load")
+        self._authorize(
+            f"checkpoint.{action}",
+            "local_write" if action == "save" else "destructive",
+        )
         method = getattr(self.device, f"snapshot_{action}", None)
         if method is None:
             raise GolemError(
@@ -727,6 +807,11 @@ class Session:
     async def frida_attach(self, target: str | int) -> None:
         """Attach Frida to a running process."""
         self._require_active()
+        self._authorize(
+            "instrument.attach",
+            "local_write",
+            package=target if isinstance(target, str) else None,
+        )
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
             self._frida = FridaBridge(self._serial, session_name=self.name)
@@ -736,6 +821,7 @@ class Session:
     async def frida_spawn(self, package: str) -> int:
         """Spawn an app under Frida (paused for early hook)."""
         self._require_active()
+        self._authorize("instrument.spawn", "local_write", package=package)
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
             self._frida = FridaBridge(self._serial, session_name=self.name)
@@ -750,6 +836,7 @@ class Session:
     ) -> dict:
         """Atomically spawn/attach, load scripts, and resume when appropriate."""
         self._require_active()
+        self._authorize("instrument.run", "local_write", package=package)
         from golem.frida_bridge import FridaBridge
         if not script_names:
             raise GolemError("frida_scripts_empty", "at least one Frida script is required")
@@ -835,18 +922,21 @@ class Session:
         Returns "apex", "remount", or "legacy" indicating which method was used.
         """
         self._require_serial()
+        self._authorize("proxy.install_ca", "high_risk")
         from golem.proxy import install_ca_cert
         return await install_ca_cert(self._serial, cert_path)
 
     async def proxy_configure(self, host: str = "10.0.2.2", port: int = 8082) -> None:
         """Set device HTTP proxy to point at mitmproxy."""
         self._require_serial()
+        self._authorize("proxy.configure", "local_write", host=host)
         from golem.proxy import configure_proxy
         await configure_proxy(self._serial, host, port)
 
     async def proxy_clear(self) -> None:
         """Remove proxy configuration from device."""
         self._require_serial()
+        self._authorize("proxy.clear", "local_write")
         from golem.proxy import clear_proxy
         await clear_proxy(self._serial)
 

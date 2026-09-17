@@ -100,6 +100,7 @@ golem target com.example.app --session test-phone --headed
 golem experiment test-phone start "exported service" "an untrusted caller can write a private marker"
 golem research test-phone add hypothesis "untrusted input may cross the app boundary"
 golem research test-phone summary --json
+golem scope test-phone apply ./scope.json --json
 golem close test-phone
 golem destroy test-phone
 
@@ -109,6 +110,9 @@ golem daemon
 # start the MCP server (stdio)
 golem mcp
 ```
+
+For autonomous testing, bind the session to a short-lived authorization
+manifest first. See [scope policy](docs/scope-policy.md).
 
 #### Direct Client
 
