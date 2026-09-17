@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -11,6 +12,7 @@ from typing import ClassVar
 from urllib.parse import urlparse
 
 from golem.errors import GolemError
+from golem.locking import file_lock
 
 
 @dataclass(frozen=True)
@@ -22,8 +24,13 @@ class PolicyDecision:
     reason: str
     device: str | None = None
     package: str | None = None
+    actor_package: str | None = None
+    component: str | None = None
+    authority: str | None = None
     host: str | None = None
     scheme: str | None = None
+    local_path: str | None = None
+    device_path: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -53,10 +60,17 @@ class ScopePolicy:
         self.expires_at = float(data.get("expires_at", 0))
         self.devices = _strings(data, "devices")
         self.packages = _strings(data, "packages")
+        self.actor_packages = _strings(data, "actor_packages")
+        self.components = _strings(data, "components")
+        self.authorities = _strings(data, "authorities")
         self.hosts = _strings(data, "hosts")
         self.uri_schemes = _strings(data, "uri_schemes")
         self.allowed_actions = _strings(data, "allowed_actions")
         self.allowed_classes = _strings(data, "allowed_classes")
+        self.local_paths = _strings(data, "local_paths")
+        self.device_paths = _strings(data, "device_paths")
+        self.allow_raw_shell = data.get("allow_raw_shell", False) is True
+        self.allow_raw_frida = data.get("allow_raw_frida", False) is True
         invalid_classes = sorted(set(self.allowed_classes) - self.ACTION_CLASSES)
         if invalid_classes:
             raise GolemError(
@@ -83,8 +97,14 @@ class ScopePolicy:
         *,
         device: str | None = None,
         package: str | None = None,
+        actor_package: str | None = None,
+        component: str | None = None,
+        authority: str | None = None,
         host: str | None = None,
         scheme: str | None = None,
+        local_path: str | None = None,
+        device_path: str | None = None,
+        raw_capability: str | None = None,
     ) -> PolicyDecision:
         now = time.time()
         reason = "allowed"
@@ -101,10 +121,24 @@ class ScopePolicy:
             allowed, reason = False, "device_out_of_scope"
         elif package is not None and not _matches(package, self.packages):
             allowed, reason = False, "package_out_of_scope"
+        elif actor_package is not None and not _matches(actor_package, self.actor_packages):
+            allowed, reason = False, "actor_package_out_of_scope"
+        elif component is not None and not _matches(component, self.components):
+            allowed, reason = False, "component_out_of_scope"
+        elif authority is not None and not _matches(authority, self.authorities):
+            allowed, reason = False, "authority_out_of_scope"
         elif host is not None and not _matches(host, self.hosts):
             allowed, reason = False, "host_out_of_scope"
         elif scheme is not None and not _matches(scheme, self.uri_schemes):
             allowed, reason = False, "uri_scheme_not_allowed"
+        elif local_path is not None and not _matches(local_path, self.local_paths):
+            allowed, reason = False, "local_path_out_of_scope"
+        elif device_path is not None and not _matches(device_path, self.device_paths):
+            allowed, reason = False, "device_path_out_of_scope"
+        elif raw_capability == "shell" and not self.allow_raw_shell:
+            allowed, reason = False, "raw_shell_not_allowed"
+        elif raw_capability == "frida" and not self.allow_raw_frida:
+            allowed, reason = False, "raw_frida_not_allowed"
         return PolicyDecision(
             timestamp=now,
             action=action,
@@ -113,8 +147,13 @@ class ScopePolicy:
             reason=reason,
             device=device,
             package=package,
+            actor_package=actor_package,
+            component=component,
+            authority=authority,
             host=host,
             scheme=scheme,
+            local_path=local_path,
+            device_path=device_path,
         )
 
 
@@ -125,6 +164,8 @@ class PolicyGate:
         self.profile_dir = profile_dir
         self.path = profile_dir / "scope.json"
         self.audit_path = profile_dir / "policy-audit.jsonl"
+        self._lock = profile_dir / "policy.lock"
+        self._audit_lock = profile_dir / "policy-audit.lock"
 
     @property
     def configured(self) -> bool:
@@ -133,9 +174,29 @@ class PolicyGate:
     def apply(self, source: Path) -> ScopePolicy:
         policy = ScopePolicy.read(source.expanduser().resolve())
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(policy.data, indent=2) + "\n")
-        temporary.replace(self.path)
+        with file_lock(self._lock):
+            if self.path.is_file():
+                current = ScopePolicy.read(self.path)
+                if current.data == policy.data:
+                    return current
+                raise GolemError(
+                    "policy_already_configured",
+                    "an active session scope policy cannot be replaced in place",
+                    hints=[
+                        "Use a new session for a different authorization scope.",
+                        "A human operator may remove the profile policy outside the agent workflow after the run ends.",
+                    ],
+                )
+            temporary = self.path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(policy.data, indent=2) + "\n")
+            temporary.replace(self.path)
+        self._audit_raw({
+            "timestamp": time.time(),
+            "type": "policy_configured",
+            "name": policy.name,
+            "policy_sha256": hashlib.sha256(self.path.read_bytes()).hexdigest(),
+            "expires_at": policy.expires_at,
+        })
         return policy
 
     def status(self) -> dict:
@@ -164,8 +225,14 @@ class PolicyGate:
         *,
         device: str | None = None,
         package: str | None = None,
+        actor_package: str | None = None,
+        component: str | None = None,
+        authority: str | None = None,
         uri: str | None = None,
         host: str | None = None,
+        local_path: str | None = None,
+        device_path: str | None = None,
+        raw_capability: str | None = None,
     ) -> PolicyDecision:
         parsed = urlparse(uri) if uri else None
         effective_host = host or (parsed.hostname if parsed else None)
@@ -179,16 +246,27 @@ class PolicyGate:
                 reason="policy_not_configured",
                 device=device,
                 package=package,
+                actor_package=actor_package,
+                component=component,
+                authority=authority,
                 host=effective_host,
                 scheme=scheme,
+                local_path=local_path,
+                device_path=device_path,
             )
         decision = ScopePolicy.read(self.path).decide(
             action,
             classification,
             device=device,
             package=package,
+            actor_package=actor_package,
+            component=component,
+            authority=authority,
             host=effective_host,
             scheme=scheme,
+            local_path=local_path,
+            device_path=device_path,
+            raw_capability=raw_capability,
         )
         self._audit(decision)
         if not decision.allowed:
@@ -201,9 +279,13 @@ class PolicyGate:
         return decision
 
     def _audit(self, decision: PolicyDecision) -> None:
+        self._audit_raw(decision.to_dict())
+
+    def _audit_raw(self, payload: dict) -> None:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        with self.audit_path.open("a") as handle:
-            handle.write(json.dumps(decision.to_dict(), default=str) + "\n")
+        with file_lock(self._audit_lock):
+            with self.audit_path.open("a") as handle:
+                handle.write(json.dumps(payload, default=str) + "\n")
 
 
 def _strings(data: dict, key: str) -> list[str]:

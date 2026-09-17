@@ -910,6 +910,7 @@ async def _run(args):
             if args.duration:
                 await asyncio.sleep(args.duration)
             result["messages"] = (await session.frida_messages())[-250:]
+            result["message_stats"] = session.frida_message_stats()
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
             else:

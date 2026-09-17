@@ -64,7 +64,9 @@ def test_policy_gate_persists_denied_decisions_to_audit_log(tmp_path):
             package="com.example.target",
         )
     assert failure.value.code == "policy_denied"
-    event = json.loads(gate.audit_path.read_text().splitlines()[0])
+    events = [json.loads(line) for line in gate.audit_path.read_text().splitlines()]
+    assert events[0]["type"] == "policy_configured"
+    event = events[-1]
     assert event["allowed"] is False
     assert event["reason"] == "action_class_not_allowed"
 
@@ -84,3 +86,49 @@ def test_unconfigured_gate_declares_legacy_mode(tmp_path):
     gate = PolicyGate(tmp_path / "profile")
     assert gate.status()["mode"] == "legacy_unrestricted"
     assert gate.authorize("shell", "high_risk").reason == "policy_not_configured"
+
+
+def test_raw_subchannels_require_a_separate_explicit_capability():
+    policy = ScopePolicy(_policy(
+        allowed_actions=["device.shell", "instrument.raw"],
+        allowed_classes=["high_risk"],
+    ))
+    shell = policy.decide("device.shell", "high_risk", raw_capability="shell")
+    frida = policy.decide("instrument.raw", "high_risk", raw_capability="frida")
+    assert shell.reason == "raw_shell_not_allowed"
+    assert frida.reason == "raw_frida_not_allowed"
+
+
+def test_policy_cannot_be_replaced_in_place(tmp_path):
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    first.write_text(json.dumps(_policy(name="first")))
+    second.write_text(json.dumps(_policy(name="second")))
+    gate = PolicyGate(tmp_path / "profile")
+    gate.apply(first)
+
+    with pytest.raises(GolemError) as failure:
+        gate.apply(second)
+    assert failure.value.code == "policy_already_configured"
+    assert gate.status()["name"] == "first"
+
+
+def test_file_transfer_checks_both_host_and_device_paths():
+    policy = ScopePolicy(_policy(
+        allowed_actions=["device.push"],
+        allowed_classes=["local_write"],
+        local_paths=["/tmp/fixtures/*"],
+        device_paths=["/data/local/tmp/golem/*"],
+    ))
+    assert policy.decide(
+        "device.push",
+        "local_write",
+        local_path="/tmp/fixtures/canary.txt",
+        device_path="/data/local/tmp/golem/canary.txt",
+    ).allowed
+    assert policy.decide(
+        "device.push",
+        "local_write",
+        local_path="/etc/shadow",
+        device_path="/data/local/tmp/golem/canary.txt",
+    ).reason == "local_path_out_of_scope"

@@ -24,6 +24,7 @@ from golem.evidence import EvidenceStore
 from golem.experiments import ExperimentStore
 from golem.research import ResearchGraph
 from golem.observe import Element, format_elements, parse_hierarchy
+from golem.names import validate_session_name
 from golem.policy import PolicyGate
 from golem.runner import run
 
@@ -54,7 +55,7 @@ class Session:
 
     def __init__(self, name: str, device: Device, *, profile_dir: Path | None = None,
                  device_spec: str = "avd"):
-        self.name = name
+        self.name = validate_session_name(name)
         self.device = device
         self.device_spec = device_spec
         self._state = State.HIBERNATED
@@ -66,6 +67,7 @@ class Session:
         self._evidence: EvidenceStore | None = None
         self._health: HealthMonitor | None = None
         self._frida = None
+        self._instrument_package: str | None = None
         self._experiments: ExperimentStore | None = None
         self._research: ResearchGraph | None = None
         self._policy = PolicyGate(self._profile_dir)
@@ -126,16 +128,28 @@ class Session:
         classification: str,
         *,
         package: str | None = None,
+        actor_package: str | None = None,
+        component: str | None = None,
+        authority: str | None = None,
         uri: str | None = None,
         host: str | None = None,
+        local_path: str | None = None,
+        device_path: str | None = None,
+        raw_capability: str | None = None,
     ) -> None:
         self.policy.authorize(
             action,
             classification,
             device=self._serial,
             package=package,
+            actor_package=actor_package,
+            component=component,
+            authority=authority,
             uri=uri,
             host=host,
+            local_path=local_path,
+            device_path=device_path,
+            raw_capability=raw_capability,
         )
 
     async def health_check(self) -> dict:
@@ -207,6 +221,7 @@ class Session:
                 log.debug("Frida detach failed while closing %s: %s", self.name, exc)
         self._state = State.HIBERNATED
         self._d = None
+        self._instrument_package = None
         self._save_meta()
         log.info("session '%s' hibernated", self.name)
 
@@ -220,6 +235,7 @@ class Session:
         await self.device.shutdown()
         self._state = State.HIBERNATED
         self._d = None
+        self._instrument_package = None
         import shutil
         if self._profile_dir.exists():
             shutil.rmtree(self._profile_dir)
@@ -277,6 +293,8 @@ class Session:
         apk_path: str | list[str],
         *,
         bypass_low_target_sdk_block: bool = False,
+        _policy_action: str = "app.install",
+        _policy_actor: bool = False,
     ) -> dict:
         """Install an APK set with ABI checks and actionable diagnostics."""
         self._require_active()
@@ -300,7 +318,12 @@ class Session:
                 context={"apks": [item.to_dict() for item in artifacts]},
             )
         package = (bases[0] if bases else artifacts[0]).package_name
-        self._authorize("app.install", "local_write", package=package)
+        self._authorize(
+            _policy_action,
+            "local_write",
+            package=None if _policy_actor else package,
+            actor_package=package if _policy_actor else None,
+        )
 
         abi_output = await self.shell(
             "getprop ro.product.cpu.abilist",
@@ -639,7 +662,11 @@ class Session:
     ) -> str:
         """Run a shell command on the device."""
         self._require_active()
-        self._authorize(_policy_action, _policy_classification)
+        self._authorize(
+            _policy_action,
+            _policy_classification,
+            raw_capability="shell" if _policy_action == "device.shell" else None,
+        )
         from golem.runner import run
         result = await run(
             ["adb", "-s", self._serial, "shell", cmd],
@@ -707,8 +734,15 @@ class Session:
 
     async def push(self, local: str, remote: str) -> None:
         self._require_active()
+        local_path = str(Path(local).expanduser().resolve())
+        self._authorize(
+            "device.push",
+            "local_write",
+            local_path=local_path,
+            device_path=remote,
+        )
         await run(
-            ["adb", "-s", self._serial, "push", local, remote],
+            ["adb", "-s", self._serial, "push", local_path, remote],
             timeout=120,
             error_code="adb_push_failed",
             hints=["Check the local path and device storage permissions."],
@@ -716,8 +750,15 @@ class Session:
 
     async def pull(self, remote: str, local: str) -> None:
         self._require_active()
+        local_path = str(Path(local).expanduser().resolve())
+        self._authorize(
+            "device.pull",
+            "read",
+            local_path=local_path,
+            device_path=remote,
+        )
         await run(
-            ["adb", "-s", self._serial, "pull", remote, local],
+            ["adb", "-s", self._serial, "pull", remote, local_path],
             timeout=120,
             error_code="adb_pull_failed",
             hints=["Check the remote path and local destination permissions."],
@@ -804,29 +845,61 @@ class Session:
 
     # ── Frida instrumentation ──
 
+    async def _package_for_pid(self, pid: int) -> str:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise GolemError("invalid_pid", f"invalid process ID: {pid!r}")
+        result = await run(
+            ["adb", "-s", self._serial, "shell", "ps", "-A", "-o", "PID,NAME"],
+            check=False,
+            timeout=15,
+        )
+        for line in result.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                package = parts[1].split(":", 1)[0]
+                try:
+                    return self._validate_package(package)
+                except GolemError:
+                    break
+        raise GolemError(
+            "frida_pid_package_unresolved",
+            f"cannot resolve PID {pid} to an Android package",
+            hints=["Attach by package name, or refresh the process list and retry."],
+            context={"pid": pid},
+        )
+
     async def frida_attach(self, target: str | int) -> None:
         """Attach Frida to a running process."""
         self._require_active()
+        target_package = (
+            self._validate_package(target)
+            if isinstance(target, str)
+            else await self._package_for_pid(target)
+        )
         self._authorize(
             "instrument.attach",
             "local_write",
-            package=target if isinstance(target, str) else None,
+            package=target_package,
         )
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
             self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
-        await self._frida.attach(target)
+        await self._frida.attach(target, package_hint=target_package)
+        self._instrument_package = target_package
 
     async def frida_spawn(self, package: str) -> int:
         """Spawn an app under Frida (paused for early hook)."""
         self._require_active()
+        package = self._validate_package(package)
         self._authorize("instrument.spawn", "local_write", package=package)
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
             self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
-        return await self._frida.spawn(package)
+        pid = await self._frida.spawn(package)
+        self._instrument_package = package
+        return pid
 
     async def frida_instrument(
         self,
@@ -836,7 +909,12 @@ class Session:
     ) -> dict:
         """Atomically spawn/attach, load scripts, and resume when appropriate."""
         self._require_active()
+        package = self._validate_package(package)
         self._authorize("instrument.run", "local_write", package=package)
+        for script_name in script_names:
+            self._authorize(
+                f"instrument.load.{script_name}", "local_write", package=package
+            )
         from golem.frida_bridge import FridaBridge
         if not script_names:
             raise GolemError("frida_scripts_empty", "at least one Frida script is required")
@@ -855,9 +933,11 @@ class Session:
                 await self._frida.detach()
                 raise
             self._frida.resume(pid)
+            self._instrument_package = package
         else:
-            await self._frida.attach(package)
+            await self._frida.attach(package, package_hint=package)
             await self._frida.load_scripts(*script_names)
+            self._instrument_package = package
         return {
             "ok": True,
             "package": package,
@@ -875,12 +955,24 @@ class Session:
         """Load Frida scripts by name (from scripts/ dir)."""
         if not hasattr(self, "_frida") or not self._frida or not self._frida.is_attached:
             raise RuntimeError("frida not attached — call frida_attach() first")
+        for script_name in script_names:
+            self._authorize(
+                f"instrument.load.{script_name}",
+                "local_write",
+                package=self._instrument_package,
+            )
         return await self._frida.load_scripts(*script_names)
 
     async def frida_run(self, js: str):
         """Run a one-off Frida snippet."""
         if not hasattr(self, "_frida") or not self._frida or not self._frida.is_attached:
             raise RuntimeError("frida not attached — call frida_attach() first")
+        self._authorize(
+            "instrument.raw",
+            "high_risk",
+            package=self._instrument_package,
+            raw_capability="frida",
+        )
         return await self._frida.run_snippet(js)
 
     async def frida_messages(
@@ -893,6 +985,11 @@ class Session:
         if clear:
             self._frida.clear_messages(script)
         return messages
+
+    def frida_message_stats(self) -> dict:
+        if not self._frida:
+            return {"retained": 0, "dropped": 0, "capacity": 0, "scripts": {}}
+        return self._frida.message_stats
 
     async def frida_processes(self) -> list[dict]:
         """List processes visible to Frida on this device."""
@@ -907,6 +1004,7 @@ class Session:
         """Detach Frida from the current process."""
         if hasattr(self, "_frida") and self._frida:
             await self._frida.detach()
+        self._instrument_package = None
 
     @staticmethod
     def frida_scripts_available() -> list[str]:

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from golem import config
 from golem.device import Device, create_device
+from golem.errors import GolemError
+from golem.names import validate_session_name
 from golem.session import Session, State
 
 log = logging.getLogger(__name__)
@@ -45,8 +47,8 @@ class Pool:
             if meta_path.exists():
                 try:
                     meta = json.loads(meta_path.read_text())
-                    name = meta.get("name", d.name)
-                except (json.JSONDecodeError, OSError):
+                    name = validate_session_name(meta.get("name", d.name))
+                except (json.JSONDecodeError, OSError, GolemError):
                     log.warning("skipping corrupted profile: %s", d.name)
                     continue
                 if name not in self._sessions:
@@ -63,6 +65,7 @@ class Pool:
         **device_kwargs,
     ) -> Session:
         """Create a new session, optionally launching it immediately."""
+        name = validate_session_name(name)
         if name in self._sessions and self._sessions[name] is not None:
             existing = self._sessions[name]
             if existing.state == State.ACTIVE:
@@ -82,6 +85,7 @@ class Pool:
 
     async def get(self, name: str, *, launch: bool = False) -> Session:
         """Get a session by name. Optionally relaunch if hibernated."""
+        name = validate_session_name(name)
         session = self._sessions.get(name)
         if session is None:
             profile = config.PROFILES_DIR / name
@@ -124,6 +128,7 @@ class Pool:
         await session.close()
 
     async def destroy(self, name: str) -> None:
+        name = validate_session_name(name)
         try:
             session = await self.get(name)
             await session.destroy()

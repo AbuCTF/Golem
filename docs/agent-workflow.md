@@ -166,6 +166,12 @@ package and PID, trace correlation ID, optional thread/UID/component fields,
 and the collector's redaction classification. Unavailable attribution remains
 `null`; Golem does not infer it from nearby events.
 
+Frida message buffers are bounded. `golem instrument` reports retained and
+dropped counts, and asynchronous script errors appear as degraded runtime
+events instead of disappearing into debug logs. Preserve important runtime
+events as evidence during long sessions rather than treating the in-memory
+buffer as durable storage.
+
 ## MCP contract
 
 Start the stdio server with `golem mcp`. The high-level tools are:

@@ -98,3 +98,14 @@ def test_finding_requires_validated_parent_scope_and_impact_evidence(tmp_path):
     )
     assert finding.status == "validated"
     assert graph.summary()["counts"]["finding"] == 1
+
+
+def test_concurrent_graph_instances_do_not_overwrite_each_other(tmp_path):
+    first = ResearchGraph("target", base_dir=tmp_path)
+    second = ResearchGraph("target", base_dir=tmp_path)
+
+    node_a = first.add_node("observation", "from worker a")
+    node_b = second.add_node("observation", "from worker b")
+
+    reloaded = ResearchGraph("target", base_dir=tmp_path)
+    assert {item.id for item in reloaded.nodes()} == {node_a.id, node_b.id}

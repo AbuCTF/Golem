@@ -173,13 +173,12 @@ def create_mcp_server():
             ),
             Tool(
                 name="golem_scope_policy",
-                description="Apply, inspect, or preflight a machine-enforced scope policy. Once applied, consequential Session operations share this gate across CLI, Python, daemon, and MCP paths.",
+                description="Inspect or preflight a machine-enforced scope policy. Policy installation is deliberately excluded from the agent-facing MCP surface. Once a human applies a policy, consequential Session operations share the same gate.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "session": {"type": "string"},
-                        "action": {"type": "string", "enum": ["status", "apply", "preflight"]},
-                        "manifest": {"type": "string"},
+                        "action": {"type": "string", "enum": ["status", "preflight"]},
                         "operation": {"type": "string"},
                         "classification": {"type": "string"},
                         "device": {"type": "string"},
@@ -791,8 +790,6 @@ def create_mcp_server():
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 
             if name == "golem_scope_policy":
-                from pathlib import Path
-
                 from golem import config
                 from golem.policy import PolicyGate
 
@@ -800,9 +797,6 @@ def create_mcp_server():
                 action = arguments["action"]
                 if action == "status":
                     payload = gate.status()
-                elif action == "apply":
-                    policy = gate.apply(Path(arguments.get("manifest", "")))
-                    payload = {"ok": True, "name": policy.name, **gate.status()}
                 elif action == "preflight":
                     payload = gate.authorize(
                         arguments.get("operation", ""),

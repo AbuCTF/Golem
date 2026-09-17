@@ -36,3 +36,17 @@ def test_closed_experiment_cannot_be_mutated(tmp_path):
     with pytest.raises(GolemError) as failure:
         store.record(experiment.id, "note", "late mutation")
     assert failure.value.code == "experiment_closed"
+
+
+def test_concurrent_experiment_stores_preserve_both_workers(tmp_path):
+    first = ExperimentStore("target", base_dir=tmp_path)
+    second = ExperimentStore("target", base_dir=tmp_path)
+
+    experiment_a = first.start("worker a", "first hypothesis")
+    experiment_b = second.start("worker b", "second hypothesis")
+
+    reloaded = ExperimentStore("target", base_dir=tmp_path)
+    assert {item.id for item in reloaded.list()} == {
+        experiment_a.id,
+        experiment_b.id,
+    }

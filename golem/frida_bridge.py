@@ -13,6 +13,7 @@ import logging
 import lzma
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,9 +35,11 @@ _BRIDGE_BUILD_LOCK = asyncio.Lock()
 class ScriptHandle:
     name: str
     script: Any
-    messages: list[dict] = field(default_factory=list)
-    errors: list[dict] = field(default_factory=list)
+    messages: deque[dict] = field(default_factory=lambda: deque(maxlen=5000))
+    errors: deque[dict] = field(default_factory=lambda: deque(maxlen=100))
     active: bool = True
+    degraded: bool = False
+    dropped_messages: int = 0
 
 
 class FridaBridge:
@@ -55,7 +58,8 @@ class FridaBridge:
         self._session = None
         self._scripts: dict[str, ScriptHandle] = {}
         self._on_message = on_message or self._default_on_message
-        self._message_log: list[dict] = []
+        self._message_log: deque[dict] = deque(maxlen=10000)
+        self._dropped_messages = 0
         self._detached_reason: str | None = None
         self._target_package: str | None = None
         self._target_pid: int | None = None
@@ -216,7 +220,13 @@ class FridaBridge:
         )
         log.info("frida-server %s (%s) installed on device", version, arch)
 
-    async def attach(self, target: str | int, *, timeout: float = 15) -> None:
+    async def attach(
+        self,
+        target: str | int,
+        *,
+        timeout: float = 15,
+        package_hint: str | None = None,
+    ) -> None:
         """Attach to a process, waiting for late process creation when named."""
         if not self._device:
             await self.connect()
@@ -229,7 +239,9 @@ class FridaBridge:
                 )
                 self._session.on("detached", self._handle_detached)
                 self._detached_reason = None
-                self._target_package = target if isinstance(target, str) else None
+                self._target_package = package_hint or (
+                    target if isinstance(target, str) else None
+                )
                 self._target_pid = target if isinstance(target, int) else None
                 self._correlation_id = new_correlation_id()
                 log.info("frida attached to %s", target)
@@ -415,7 +427,7 @@ class FridaBridge:
         """Get collected messages, optionally filtered by script."""
         if script_name:
             handle = self._scripts.get(script_name)
-            return handle.messages if handle else []
+            return list(handle.messages) if handle else []
         return list(self._message_log)
 
     def clear_messages(self, script_name: str | None = None) -> None:
@@ -468,15 +480,35 @@ class FridaBridge:
                 "payload": payload,
                 "event": event.to_dict(),
             }
-            self._message_log.append(entry)
             handle = self._scripts.get(script_name)
-            if handle:
-                handle.messages.append(entry)
+            self._append_entry(entry, handle)
             self._on_message(script_name, payload)
         elif msg_type == "error":
             handle = self._scripts.get(script_name)
             if handle:
                 handle.errors.append(message)
+                handle.degraded = True
+            payload = {
+                "type": "instrumentation_error",
+                "description": message.get("description", ""),
+                "stack": message.get("stack"),
+                "file_name": message.get("fileName"),
+                "line_number": message.get("lineNumber"),
+            }
+            entry = {
+                "script": script_name,
+                "payload": payload,
+                "event": runtime_event(
+                    source=f"frida:{script_name}",
+                    payload=payload,
+                    session=self._session_name,
+                    device=self._serial,
+                    package=self._target_package,
+                    pid=self._target_pid,
+                    correlation_id=self._correlation_id,
+                ).to_dict(),
+            }
+            self._append_entry(entry, handle)
             log.error("frida error in '%s': %s", script_name, message.get("description", ""))
 
     def _handle_detached(self, reason, crash=None) -> None:
@@ -501,8 +533,17 @@ class FridaBridge:
             pid=self._target_pid,
             correlation_id=self._correlation_id,
         ).to_dict()
-        self._message_log.append(entry)
+        self._append_entry(entry)
         log.warning("frida session detached: %s", reason)
+
+    def _append_entry(self, entry: dict, handle: ScriptHandle | None = None) -> None:
+        if len(self._message_log) == self._message_log.maxlen:
+            self._dropped_messages += 1
+        self._message_log.append(entry)
+        if handle is not None:
+            if len(handle.messages) == handle.messages.maxlen:
+                handle.dropped_messages += 1
+            handle.messages.append(entry)
 
     def _default_on_message(self, script_name: str, payload: Any) -> None:
         msg_type = payload.get("type", "?") if isinstance(payload, dict) else "?"
@@ -519,6 +560,23 @@ class FridaBridge:
     @property
     def detached_reason(self) -> str | None:
         return self._detached_reason
+
+    @property
+    def message_stats(self) -> dict:
+        return {
+            "retained": len(self._message_log),
+            "dropped": self._dropped_messages,
+            "capacity": self._message_log.maxlen,
+            "scripts": {
+                name: {
+                    "retained": len(handle.messages),
+                    "dropped": handle.dropped_messages,
+                    "capacity": handle.messages.maxlen,
+                    "degraded": handle.degraded,
+                }
+                for name, handle in self._scripts.items()
+            },
+        }
 
     @staticmethod
     def available_scripts() -> list[str]:

@@ -13,6 +13,8 @@ def test_webview_monitor_covers_hybrid_boundaries_without_recursive_hooks():
         "WebMessageListener.onPostMessage",
         "createWebMessageChannel",
         "WebMessagePort.postMessage",
+        "WebMessagePort.onMessage",
+        "WebMessagePort.setWebMessageCallback",
         "shouldOverrideUrlLoading",
         "onPageFinished",
         'op: "rawQuery"',

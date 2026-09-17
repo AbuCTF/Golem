@@ -11,6 +11,8 @@ from typing import ClassVar
 
 from golem import config
 from golem.errors import GolemError
+from golem.locking import file_lock
+from golem.names import validate_session_name
 
 
 @dataclass
@@ -87,10 +89,11 @@ class ResearchGraph:
         evidence_store=None,
         experiment_store=None,
     ):
-        self.session_name = session_name
+        self.session_name = validate_session_name(session_name)
         self._dir = (base_dir or config.ARTIFACTS_DIR) / session_name / "research"
         self._dir.mkdir(parents=True, exist_ok=True)
         self._index = self._dir / "graph.json"
+        self._lock = self._dir / "graph.lock"
         self._nodes: dict[str, ResearchNode] = {}
         self._edges: dict[str, ResearchEdge] = {}
         self._evidence_store = evidence_store
@@ -110,21 +113,17 @@ class ResearchGraph:
         if not title.strip():
             raise GolemError("research_node_invalid", "node title cannot be empty")
         evidence = self._check_evidence(evidence_ids or [])
-        now = time.time()
-        node = ResearchNode(
-            id=f"{kind[:4]}_{uuid.uuid4().hex[:10]}",
-            kind=kind,
-            title=title.strip(),
-            description=description.strip(),
-            status="unvalidated" if kind == "hypothesis" else "recorded",
-            created_at=now,
-            updated_at=now,
-            evidence_ids=evidence,
-            attributes=attributes or {},
-        )
-        self._nodes[node.id] = node
-        self._save()
-        return node
+        with file_lock(self._lock):
+            self._load()
+            node = self._make_node(
+                kind,
+                title,
+                description=description,
+                evidence_ids=evidence,
+                attributes=attributes,
+            )
+            self._save()
+            return node
 
     def link(
         self,
@@ -135,26 +134,26 @@ class ResearchGraph:
         evidence_ids: list[str] | None = None,
         attributes: dict | None = None,
     ) -> ResearchEdge:
-        self.get(source)
-        self.get(target)
         if relation not in self.RELATIONS:
             raise GolemError(
                 "research_relation_invalid",
                 f"unsupported research relation: {relation}",
                 hints=[f"Use one of: {', '.join(sorted(self.RELATIONS))}."],
             )
-        edge = ResearchEdge(
-            id=f"edge_{uuid.uuid4().hex[:10]}",
-            source=source,
-            relation=relation,
-            target=target,
-            created_at=time.time(),
-            evidence_ids=self._check_evidence(evidence_ids or []),
-            attributes=attributes or {},
-        )
-        self._edges[edge.id] = edge
-        self._save()
-        return edge
+        evidence = self._check_evidence(evidence_ids or [])
+        with file_lock(self._lock):
+            self._load()
+            self._get_memory(source)
+            self._get_memory(target)
+            edge = self._make_edge(
+                source,
+                relation,
+                target,
+                evidence_ids=evidence,
+                attributes=attributes,
+            )
+            self._save()
+            return edge
 
     def validate_primitive(
         self,
@@ -165,12 +164,6 @@ class ResearchGraph:
         experiment_ids: list[str],
         title: str | None = None,
     ) -> ResearchNode:
-        hypothesis = self.get(hypothesis_id)
-        if hypothesis.kind != "hypothesis":
-            raise GolemError(
-                "research_promotion_invalid",
-                f"expected a hypothesis, got {hypothesis.kind}: {hypothesis_id}",
-            )
         missing = [key for key in self.REQUIRED_ASSERTIONS if assertions.get(key) is not True]
         if missing:
             raise GolemError(
@@ -201,23 +194,41 @@ class ResearchGraph:
                     "all primitive experiments must have a proven outcome",
                     context={"experiment_ids": invalid},
                 )
-        primitive = self.add_node(
-            "primitive",
-            title or hypothesis.title,
-            description=hypothesis.description,
-            evidence_ids=evidence,
-            attributes={
-                "assertions": {key: True for key in self.REQUIRED_ASSERTIONS},
-                "experiment_ids": list(dict.fromkeys(experiment_ids)),
-            },
-        )
-        primitive.status = "validated"
-        primitive.updated_at = time.time()
-        hypothesis.status = "validated"
-        hypothesis.updated_at = primitive.updated_at
-        self.link(primitive.id, "derived_from", hypothesis.id, evidence_ids=evidence)
-        self._save()
-        return primitive
+        with file_lock(self._lock):
+            self._load()
+            hypothesis = self._get_memory(hypothesis_id)
+            if hypothesis.kind != "hypothesis":
+                raise GolemError(
+                    "research_promotion_invalid",
+                    f"expected a hypothesis, got {hypothesis.kind}: {hypothesis_id}",
+                )
+            if hypothesis.status != "unvalidated":
+                raise GolemError(
+                    "research_hypothesis_already_resolved",
+                    f"hypothesis {hypothesis_id} is already {hypothesis.status}",
+                )
+            primitive = self._make_node(
+                "primitive",
+                title or hypothesis.title,
+                description=hypothesis.description,
+                evidence_ids=evidence,
+                attributes={
+                    "assertions": {key: True for key in self.REQUIRED_ASSERTIONS},
+                    "experiment_ids": list(dict.fromkeys(experiment_ids)),
+                },
+            )
+            primitive.status = "validated"
+            primitive.updated_at = time.time()
+            hypothesis.status = "validated"
+            hypothesis.updated_at = primitive.updated_at
+            self._make_edge(
+                primitive.id,
+                "derived_from",
+                hypothesis.id,
+                evidence_ids=evidence,
+            )
+            self._save()
+            return primitive
 
     def create_finding(
         self,
@@ -248,39 +259,49 @@ class ResearchGraph:
                 "research_primitive_required",
                 "a finding requires at least one validated primitive",
             )
-        primitives = [self.get(item) for item in dict.fromkeys(primitive_ids)]
-        invalid = [item.id for item in primitives if item.kind != "primitive" or item.status != "validated"]
-        if invalid:
-            raise GolemError(
-                "research_primitive_unvalidated",
-                "every parent primitive must be validated",
-                context={"primitive_ids": invalid},
+        with file_lock(self._lock):
+            self._load()
+            primitives = [
+                self._get_memory(item) for item in dict.fromkeys(primitive_ids)
+            ]
+            invalid = [
+                item.id
+                for item in primitives
+                if item.kind != "primitive" or item.status != "validated"
+            ]
+            if invalid:
+                raise GolemError(
+                    "research_primitive_unvalidated",
+                    "every parent primitive must be validated",
+                    context={"primitive_ids": invalid},
+                )
+            finding = self._make_node(
+                "finding",
+                title,
+                description=impact,
+                evidence_ids=evidence,
+                attributes={"scope": scope, "impact": impact.strip()},
             )
-        finding = self.add_node(
-            "finding",
-            title,
-            description=impact,
-            evidence_ids=evidence,
-            attributes={"scope": scope, "impact": impact.strip()},
-        )
-        finding.status = "validated"
-        finding.updated_at = time.time()
-        for primitive in primitives:
-            self.link(finding.id, "parent_of", primitive.id, evidence_ids=evidence)
-        self._save()
-        return finding
+            finding.status = "validated"
+            finding.updated_at = time.time()
+            for primitive in primitives:
+                self._make_edge(
+                    finding.id,
+                    "parent_of",
+                    primitive.id,
+                    evidence_ids=evidence,
+                )
+            self._save()
+            return finding
 
     def get(self, node_id: str) -> ResearchNode:
-        try:
-            return self._nodes[node_id]
-        except KeyError as exc:
-            raise GolemError(
-                "research_node_not_found", f"research node does not exist: {node_id}"
-            ) from exc
+        self._load()
+        return self._get_memory(node_id)
 
     def nodes(self, *, kind: str | None = None, status: str | None = None) -> list[ResearchNode]:
         if kind is not None:
             self._check_kind(kind)
+        self._load()
         items = sorted(self._nodes.values(), key=lambda item: item.created_at)
         return [
             item
@@ -290,9 +311,11 @@ class ResearchGraph:
         ]
 
     def edges(self) -> list[ResearchEdge]:
+        self._load()
         return sorted(self._edges.values(), key=lambda item: item.created_at)
 
     def summary(self) -> dict:
+        self._load()
         counts = {kind: 0 for kind in sorted(self.NODE_KINDS)}
         for node in self._nodes.values():
             counts[node.kind] += 1
@@ -302,13 +325,69 @@ class ResearchGraph:
             "edges": len(self._edges),
             "unvalidated_hypotheses": [
                 item.to_dict()
-                for item in self.nodes(kind="hypothesis", status="unvalidated")
+                for item in self._nodes.values()
+                if item.kind == "hypothesis" and item.status == "unvalidated"
             ],
             "validated_findings": [
-                item.to_dict() for item in self.nodes(kind="finding", status="validated")
+                item.to_dict()
+                for item in self._nodes.values()
+                if item.kind == "finding" and item.status == "validated"
             ],
             "graph_path": str(self._index),
         }
+
+    def _make_node(
+        self,
+        kind: str,
+        title: str,
+        *,
+        description: str = "",
+        evidence_ids: list[str] | None = None,
+        attributes: dict | None = None,
+    ) -> ResearchNode:
+        now = time.time()
+        node = ResearchNode(
+            id=f"{kind[:4]}_{uuid.uuid4().hex[:10]}",
+            kind=kind,
+            title=title.strip(),
+            description=description.strip(),
+            status="unvalidated" if kind == "hypothesis" else "recorded",
+            created_at=now,
+            updated_at=now,
+            evidence_ids=evidence_ids or [],
+            attributes=attributes or {},
+        )
+        self._nodes[node.id] = node
+        return node
+
+    def _make_edge(
+        self,
+        source: str,
+        relation: str,
+        target: str,
+        *,
+        evidence_ids: list[str] | None = None,
+        attributes: dict | None = None,
+    ) -> ResearchEdge:
+        edge = ResearchEdge(
+            id=f"edge_{uuid.uuid4().hex[:10]}",
+            source=source,
+            relation=relation,
+            target=target,
+            created_at=time.time(),
+            evidence_ids=evidence_ids or [],
+            attributes=attributes or {},
+        )
+        self._edges[edge.id] = edge
+        return edge
+
+    def _get_memory(self, node_id: str) -> ResearchNode:
+        try:
+            return self._nodes[node_id]
+        except KeyError as exc:
+            raise GolemError(
+                "research_node_not_found", f"research node does not exist: {node_id}"
+            ) from exc
 
     def _check_kind(self, kind: str) -> None:
         if kind not in self.NODE_KINDS:
@@ -332,6 +411,8 @@ class ResearchGraph:
 
     def _load(self) -> None:
         if not self._index.exists():
+            self._nodes = {}
+            self._edges = {}
             return
         try:
             raw = json.loads(self._index.read_text())
@@ -356,8 +437,18 @@ class ResearchGraph:
             json.dumps(
                 {
                     "version": 1,
-                    "nodes": [item.to_dict() for item in self.nodes()],
-                    "edges": [item.to_dict() for item in self.edges()],
+                    "nodes": [
+                        item.to_dict()
+                        for item in sorted(
+                            self._nodes.values(), key=lambda value: value.created_at
+                        )
+                    ],
+                    "edges": [
+                        item.to_dict()
+                        for item in sorted(
+                            self._edges.values(), key=lambda value: value.created_at
+                        )
+                    ],
                 },
                 indent=2,
                 default=str,

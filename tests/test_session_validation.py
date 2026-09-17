@@ -6,7 +6,7 @@ import time
 import pytest
 
 from golem.errors import CommandError, GolemError
-from golem.session import Session, _install_error
+from golem.session import Session, State, _install_error
 
 
 @pytest.mark.parametrize(
@@ -60,3 +60,29 @@ def test_session_uses_the_same_policy_gate_for_direct_callers(tmp_path):
     with pytest.raises(GolemError) as failure:
         session._authorize("app.start", "local_write", package="com.other.app")
     assert failure.value.code == "policy_denied"
+
+
+@pytest.mark.asyncio
+async def test_configured_session_blocks_raw_shell_before_adb(tmp_path):
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1,
+        "name": "no raw channels",
+        "mode": "enforce",
+        "expires_at": time.time() + 60,
+        "devices": ["emulator-5554"],
+        "packages": [],
+        "hosts": [],
+        "uri_schemes": [],
+        "allowed_actions": ["device.shell"],
+        "allowed_classes": ["high_risk"],
+    }))
+    session = Session("target", object(), profile_dir=tmp_path / "profile")
+    session._serial = "emulator-5554"
+    session._state = State.ACTIVE
+    session._d = object()
+    session.scope_apply(manifest)
+
+    with pytest.raises(GolemError) as failure:
+        await session.shell("am start -n com.other/.Activity")
+    assert failure.value.context["reason"] == "raw_shell_not_allowed"

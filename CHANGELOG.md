@@ -16,6 +16,11 @@
 - Added a backward-compatible versioned runtime-event envelope to Frida output with stable IDs, target attribution, trace correlation, monotonic timing, and explicit redaction metadata.
 - Added opt-in machine-enforced scope manifests with expiry and device, package, host, URI-scheme, operation, and action-class boundaries.
 - Enforced configured scope policies inside consequential Session methods across CLI, Python, daemon, and MCP callers, with durable allow/deny audit events.
+- Made configured session policies immutable in place and removed policy installation from the agent-facing MCP surface.
+- Extended policy boundaries to actor packages, components, authorities, host/device paths, and explicit raw-shell and raw-Frida capabilities.
+- Added strict session-name validation and cross-process locking for evidence, experiment, research-graph, and policy state.
+- Bounded Frida message retention, exposed dropped-event counters and instrumentation errors, and stopped inferring redaction guarantees from payload field names.
+- Expanded WebView message-port coverage to dynamically discovered concrete classes and limited static hybrid correlation to first-party signals.
 
 ## v0.7.1
 

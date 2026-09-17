@@ -40,7 +40,11 @@ def runtime_event(
     device: str | None = None,
     package: str | None = None,
     pid: int | None = None,
+    tid: int | None = None,
+    uid: int | None = None,
+    component: str | None = None,
     correlation_id: str | None = None,
+    redaction: str = "unverified",
 ) -> RuntimeEvent:
     """Normalize collector output without claiming unavailable attribution."""
     body = payload if isinstance(payload, dict) else {"value": payload}
@@ -58,30 +62,17 @@ def runtime_event(
         device=device,
         package=package,
         pid=_integer_or_none(body.get("pid", pid)),
-        tid=_integer_or_none(body.get("tid")),
-        uid=_integer_or_none(body.get("uid")),
-        component=_text_or_none(body.get("component")),
+        tid=_integer_or_none(body.get("tid", tid)),
+        uid=_integer_or_none(body.get("uid", uid)),
+        component=_text_or_none(body.get("component", component)),
         correlation_id=correlation_id,
-        redaction="collector_redacted" if _contains_redacted_fields(body) else "metadata_only",
+        redaction=redaction,
         payload=body,
     )
 
 
 def new_correlation_id(prefix: str = "trace") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
-
-
-def _contains_redacted_fields(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            "preview" in str(key).lower()
-            or "redact" in str(key).lower()
-            or _contains_redacted_fields(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return any(_contains_redacted_fields(item) for item in value)
-    return "<redacted>" in value if isinstance(value, str) else False
 
 
 def _integer_or_none(value: Any) -> int | None:

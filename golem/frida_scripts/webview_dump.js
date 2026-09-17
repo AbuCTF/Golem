@@ -13,6 +13,8 @@ Java.perform(function () {
 
     function _origin(value) {
         var text = String(value || "");
+        if (/^javascript:/i.test(text)) return "javascript:";
+        if (/^data:/i.test(text)) return "data:";
         var match = text.match(/^([a-z][a-z0-9+.-]*:\/\/[^\/?#]+)/i);
         return match ? match[1] : text.split(/[?#]/)[0].substring(0, 300);
     }
@@ -107,6 +109,81 @@ Java.perform(function () {
         }
     }
 
+    var _hookedPortCallbacks = {};
+    function _hookPortCallback(callback) {
+        if (!callback) return;
+        var className = String(callback.getClass().getName());
+        if (_hookedPortCallbacks[className]) return;
+        _hookedPortCallbacks[className] = true;
+        try {
+            var Callback = Java.use(className);
+            Callback.onMessage.overloads.forEach(function (overload) {
+                overload.implementation = function () {
+                    var args = Array.prototype.slice.call(arguments);
+                    var data = null;
+                    try { data = args[1] ? args[1].getData() : null; } catch (e) {}
+                    send({
+                        type: "webview",
+                        op: "WebMessagePort.onMessage",
+                        callback_class: className,
+                        data_preview: _safeText(data, 500),
+                        stack: _shortStack(),
+                    });
+                    return overload.apply(this, args);
+                };
+            });
+            send({ type: "coverage", target: className + ".onMessage", status: "monitoring" });
+        } catch (e) {
+            send({ type: "coverage", target: className + ".onMessage", status: "unavailable" });
+        }
+    }
+
+    var _hookedPorts = {};
+    function _hookPort(port) {
+        if (!port) return;
+        var className = String(port.getClass().getName());
+        if (_hookedPorts[className]) return;
+        _hookedPorts[className] = true;
+        try {
+            var PortClass = Java.use(className);
+            if (PortClass.postMessage) {
+                PortClass.postMessage.overloads.forEach(function (overload) {
+                    overload.implementation = function () {
+                        var args = Array.prototype.slice.call(arguments);
+                        var data = null;
+                        try { data = args[0] ? args[0].getData() : null; } catch (e) {}
+                        send({
+                            type: "webview",
+                            op: "WebMessagePort.postMessage",
+                            port_class: className,
+                            data_preview: _safeText(data, 500),
+                            stack: _shortStack(),
+                        });
+                        return overload.apply(this, args);
+                    };
+                });
+            }
+            if (PortClass.setWebMessageCallback) {
+                PortClass.setWebMessageCallback.overloads.forEach(function (overload) {
+                    overload.implementation = function () {
+                        var args = Array.prototype.slice.call(arguments);
+                        _hookPortCallback(args[0]);
+                        send({
+                            type: "webview",
+                            op: "WebMessagePort.setWebMessageCallback",
+                            port_class: className,
+                            callback_class: args[0] ? String(args[0].getClass().getName()) : null,
+                        });
+                        return overload.apply(this, args);
+                    };
+                });
+            }
+            send({ type: "coverage", target: className, status: "monitoring" });
+        } catch (e) {
+            send({ type: "coverage", target: className, status: "unavailable" });
+        }
+    }
+
     // 1. addJavascriptInterface — log bridge name + methods
     try {
         var WebView = Java.use("android.webkit.WebView");
@@ -191,7 +268,8 @@ Java.perform(function () {
             send({
                 type: "webview",
                 op: "loadDataWithBaseURL",
-                baseUrl: baseUrl,
+                base_origin: _origin(baseUrl),
+                base_url: _safeText(baseUrl, 1000),
                 mimeType: mimeType,
                 data_preview: _safeText(data, 500),
             });
@@ -265,6 +343,7 @@ Java.perform(function () {
         var createChannel = WebView.createWebMessageChannel.overload();
         createChannel.implementation = function () {
             var ports = createChannel.call(this);
+            for (var i = 0; i < ports.length; i++) _hookPort(ports[i]);
             send({ type: "webview", op: "createWebMessageChannel", port_count: ports.length });
             return ports;
         };

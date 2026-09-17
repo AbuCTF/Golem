@@ -766,6 +766,8 @@ def _build_chain_hypotheses(analysis: APKAnalysis) -> None:
     """Correlate review signals into parent hypotheses without claiming impact."""
     by_name: dict[str, list[dict]] = {}
     for signal in analysis.review_signals:
+        if signal.get("origin") != "first-party":
+            continue
         by_name.setdefault(signal["signal"], []).append(signal)
 
     bridge_names = {
