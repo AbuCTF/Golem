@@ -20,6 +20,7 @@ from typing import Any
 
 from golem import config
 from golem.errors import GolemError
+from golem.events import new_correlation_id, runtime_event
 from golem.runner import run
 
 log = logging.getLogger(__name__)
@@ -41,14 +42,24 @@ class ScriptHandle:
 class FridaBridge:
     """Manages Frida instrumentation for a device session."""
 
-    def __init__(self, serial: str, *, on_message: Callable | None = None):
+    def __init__(
+        self,
+        serial: str,
+        *,
+        session_name: str | None = None,
+        on_message: Callable | None = None,
+    ):
         self._serial = serial
+        self._session_name = session_name
         self._device = None
         self._session = None
         self._scripts: dict[str, ScriptHandle] = {}
         self._on_message = on_message or self._default_on_message
         self._message_log: list[dict] = []
         self._detached_reason: str | None = None
+        self._target_package: str | None = None
+        self._target_pid: int | None = None
+        self._correlation_id: str | None = None
 
     async def connect(self) -> None:
         """Connect to Frida on the device."""
@@ -218,6 +229,9 @@ class FridaBridge:
                 )
                 self._session.on("detached", self._handle_detached)
                 self._detached_reason = None
+                self._target_package = target if isinstance(target, str) else None
+                self._target_pid = target if isinstance(target, int) else None
+                self._correlation_id = new_correlation_id()
                 log.info("frida attached to %s", target)
                 return
             except Exception as exc:  # noqa: BLE001 - Frida exposes version-specific subclasses
@@ -244,6 +258,9 @@ class FridaBridge:
         self._session = self._device.attach(pid)
         self._session.on("detached", self._handle_detached)
         self._detached_reason = None
+        self._target_package = package
+        self._target_pid = pid
+        self._correlation_id = new_correlation_id()
         log.info("spawned %s (pid=%d, paused=%s)", package, pid, paused)
         if not paused:
             self._device.resume(pid)
@@ -437,7 +454,20 @@ class FridaBridge:
         msg_type = message.get("type")
         if msg_type == "send":
             payload = message.get("payload", {})
-            entry = {"script": script_name, "payload": payload}
+            event = runtime_event(
+                source=f"frida:{script_name}",
+                payload=payload,
+                session=self._session_name,
+                device=self._serial,
+                package=self._target_package,
+                pid=self._target_pid,
+                correlation_id=self._correlation_id,
+            )
+            entry = {
+                "script": script_name,
+                "payload": payload,
+                "event": event.to_dict(),
+            }
             self._message_log.append(entry)
             handle = self._scripts.get(script_name)
             if handle:
@@ -462,6 +492,15 @@ class FridaBridge:
                 "crash": str(crash) if crash else None,
             },
         }
+        entry["event"] = runtime_event(
+            source="frida",
+            payload=entry["payload"],
+            session=self._session_name,
+            device=self._serial,
+            package=self._target_package,
+            pid=self._target_pid,
+            correlation_id=self._correlation_id,
+        ).to_dict()
         self._message_log.append(entry)
         log.warning("frida session detached: %s", reason)
 

@@ -154,6 +154,13 @@ golem checkpoint target-session load clean-install
 `network_monitor` observes connection destinations and policy decisions. It
 redacts URL queries and does not bypass TLS or alter application traffic.
 
+Every Frida message keeps its original `script` and `payload` fields and also
+contains a versioned `event` envelope. The envelope assigns a stable event ID,
+wall and monotonic timestamps, source/channel/kind, session, device, target
+package and PID, trace correlation ID, optional thread/UID/component fields,
+and the collector's redaction classification. Unavailable attribution remains
+`null`; Golem does not infer it from nearby events.
+
 ## MCP contract
 
 Start the stdio server with `golem mcp`. The high-level tools are:

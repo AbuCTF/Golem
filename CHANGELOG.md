@@ -13,6 +13,7 @@
 - Expanded `webview_dump` runtime coverage for origin policies, message ports, and redacted SQLite operation evidence.
 - Added a persistent typed research graph shared by the CLI, Python sessions, and MCP.
 - Guarded primitive and finding promotion with proven experiments, existing evidence, explicit exploitability assertions, concrete impact, and confirmed scope.
+- Added a backward-compatible versioned runtime-event envelope to Frida output with stable IDs, target attribution, trace correlation, monotonic timing, and explicit redaction metadata.
 
 ## v0.7.1
 

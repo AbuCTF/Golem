@@ -729,7 +729,7 @@ class Session:
         self._require_active()
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
-            self._frida = FridaBridge(self._serial)
+            self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
         await self._frida.attach(target)
 
@@ -738,7 +738,7 @@ class Session:
         self._require_active()
         from golem.frida_bridge import FridaBridge
         if not hasattr(self, "_frida") or self._frida is None:
-            self._frida = FridaBridge(self._serial)
+            self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
         return await self._frida.spawn(package)
 
@@ -754,7 +754,7 @@ class Session:
         if not script_names:
             raise GolemError("frida_scripts_empty", "at least one Frida script is required")
         if self._frida is None:
-            self._frida = FridaBridge(self._serial)
+            self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
 
         pid = None
@@ -812,7 +812,7 @@ class Session:
         self._require_active()
         from golem.frida_bridge import FridaBridge
         if self._frida is None:
-            self._frida = FridaBridge(self._serial)
+            self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
         return await self._frida.list_processes()
 
