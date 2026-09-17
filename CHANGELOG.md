@@ -27,6 +27,15 @@
 - Added deterministic `ipc_probe_plan` candidates to static reports, preserving per-filter intent data, effective permissions, export provenance, split-manifest sources, and an explicit unvalidated status.
 - Added policy-gated local API differential plans with principal, path, query, header, and JSON-pointer mutations.
 - Added fail-closed state isolation for write-method comparisons, policy-bound reset/probe endpoints, cancellation-shielded cleanup, redirect refusal, bounded and secret-redacted observations, neutral verdict semantics, evidence/experiment events, and Python, CLI, daemon, and MCP surfaces.
+- Added strict offline Android benchmark scenario and submission contracts with bounded generic capabilities, parent/child findings, validation evidence, and ordered exploit chains.
+- Added a device-free, closed-registry benchmark runner with short-lived digest binding, deterministic budgets, immutable terminal state, and cancellation-safe finalization.
+- Added full content and canonical metadata integrity, evidence manifests, replay receipts, and deterministic research/experiment snapshots for hash-bound evaluation.
+- Added evaluator-only deterministic scoring with private truth binding, one-to-one parent-deduplicated matching, false-positive penalties, and no credit from self-declared severity.
+- Exposed public benchmark validation and persisted-run verification/collection through CLI, daemon, and MCP while keeping execution, private truth, scoring, and verdicts out of the agent-facing surface.
+- Bound scoring to the exact persisted collection, truth-attested validation and chain evidence hashes, evidence-gated root credit, and precision penalties for claim and evidence spraying.
+- Required all four truth validation groups for root credit, restricted chains to distinct root groups, and hardened retained collection rebinding.
+- Aligned runner artifact and observation bounds with collectable submissions, reloaded adapter factories from the frozen registry at execution, and bound replay-step history, plans, events, and partial failure evidence into terminal verification.
+- Added portable Windows path validation and bounded, deadline-aware fixture hashing with per-artifact and aggregate limits.
 
 ## v0.7.1
 

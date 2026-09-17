@@ -109,3 +109,15 @@ def test_concurrent_graph_instances_do_not_overwrite_each_other(tmp_path):
 
     reloaded = ResearchGraph("target", base_dir=tmp_path)
     assert {item.id for item in reloaded.nodes()} == {node_a.id, node_b.id}
+
+
+def test_research_snapshot_is_stable_and_changes_with_graph(tmp_path):
+    graph = ResearchGraph("target", base_dir=tmp_path)
+    graph.add_node("observation", "first")
+    before = graph.export_snapshot()
+    assert before == graph.export_snapshot()
+    assert len(before["sha256"]) == 64
+
+    graph.add_node("observation", "second")
+    after = graph.export_snapshot()
+    assert after["sha256"] != before["sha256"]

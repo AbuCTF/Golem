@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -335,6 +336,30 @@ class ResearchGraph:
             ],
             "graph_path": str(self._index),
         }
+
+    def export_snapshot(self) -> dict:
+        """Return a deterministic, read-only graph snapshot with a full digest."""
+        self._load()
+        payload = {
+            "schema_version": 1,
+            "session": self.session_name,
+            "nodes": [
+                item.to_dict()
+                for item in sorted(self._nodes.values(), key=lambda value: value.id)
+            ],
+            "edges": [
+                item.to_dict()
+                for item in sorted(self._edges.values(), key=lambda value: value.id)
+            ],
+        }
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+        return {**payload, "sha256": hashlib.sha256(encoded).hexdigest()}
 
     def _make_node(
         self,

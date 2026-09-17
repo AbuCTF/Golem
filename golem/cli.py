@@ -73,6 +73,7 @@ analysis:
   scope           apply or inspect a machine-enforced session scope policy
   ipc             build or run a policy-gated cross-UID IPC probe
   api-diff        validate or run a policy-gated local API differential plan
+  benchmark       validate, verify, collect, or privately score offline benchmark runs
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -359,6 +360,27 @@ def main():
         if action == "run":
             p_action.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
         p_action.add_argument("--json", action="store_true")
+
+    # offline benchmark contracts and evaluator
+    p = sub.add_parser("benchmark")
+    p_benchmark = p.add_subparsers(dest="benchmark_cmd", required=True)
+    p_validate_scenario = p_benchmark.add_parser("validate-scenario")
+    p_validate_scenario.add_argument("scenario")
+    p_validate_submission = p_benchmark.add_parser("validate-submission")
+    p_validate_submission.add_argument("submission")
+    for action in ("status", "verify"):
+        p_action = p_benchmark.add_parser(action)
+        p_action.add_argument("run_id")
+        p_action.add_argument("--root")
+    p_collect = p_benchmark.add_parser("collect")
+    p_collect.add_argument("run_id")
+    p_collect.add_argument("--submission", required=True)
+    p_collect.add_argument("--root")
+    p_score = p_benchmark.add_parser("score")
+    p_score.add_argument("--collected", required=True)
+    p_score.add_argument("--truth", required=True)
+    p_score.add_argument("--run-id", required=True)
+    p_score.add_argument("--root")
 
     # persona
     p = sub.add_parser("persona")
@@ -660,6 +682,108 @@ async def _run(args):
             else f"{plan.id}: compared {len(plan.cases)} case(s) "
                  f"(evidence={payload.get('evidence_id', 'none')}, verdict=unassessed)"
         ))
+        return
+
+    if args.command == "benchmark":
+        from pathlib import Path
+
+        from golem import config
+        from golem.benchmark.runner import AdapterRegistry, BenchmarkRunner
+        from golem.benchmark.schema import BenchmarkScenario, BenchmarkSubmission
+        from golem.errors import GolemError
+
+        def read_bytes(filename: str, *, max_bytes: int = 4 * 1024 * 1024):
+            supplied = Path(filename).expanduser()
+            if supplied.is_symlink():
+                raise GolemError(
+                    "benchmark_document_invalid",
+                    "benchmark document must be a regular JSON file within its byte limit",
+                )
+            path = supplied.resolve()
+            if not path.is_file() or path.stat().st_size > max_bytes:
+                raise GolemError(
+                    "benchmark_document_invalid",
+                    "benchmark document must be a regular JSON file within its byte limit",
+                )
+            return path.read_bytes()
+
+        def read_document(filename: str, *, max_bytes: int = 4 * 1024 * 1024):
+            def reject_duplicates(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise GolemError(
+                            "benchmark_document_invalid",
+                            f"benchmark document contains duplicate field: {key}",
+                        )
+                    value[key] = item
+                return value
+
+            try:
+                return json.loads(
+                    read_bytes(filename, max_bytes=max_bytes),
+                    object_pairs_hook=reject_duplicates,
+                )
+            except GolemError:
+                raise
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise GolemError(
+                    "benchmark_document_invalid", "benchmark document is not valid JSON"
+                ) from exc
+
+        action = args.benchmark_cmd
+        if action == "validate-scenario":
+            scenario = BenchmarkScenario.parse(read_bytes(args.scenario, max_bytes=256 * 1024))
+            payload = {
+                "validated": True,
+                "executed": False,
+                "scenario_id": scenario.id,
+                "scenario_sha256": scenario.scenario_hash,
+                "track": scenario.track,
+                "capabilities": [item.to_dict() for item in scenario.capabilities],
+                "verdict": None,
+            }
+        elif action == "validate-submission":
+            submission = BenchmarkSubmission.from_dict(read_document(args.submission))
+            payload = {
+                "validated": True,
+                "executed": False,
+                "scenario_id": submission.scenario_id,
+                "scenario_sha256": submission.scenario_hash,
+                "claims": len(submission.claims),
+                "chains": len(submission.chains),
+                "verdict": None,
+            }
+        elif action == "score":
+            from golem.benchmark.scoring import GroundTruth, score_collected_run
+
+            truth = GroundTruth.from_dict(read_document(args.truth))
+            root = Path(args.root).expanduser().resolve() if args.root else (
+                config.ARTIFACTS_DIR / "benchmarks" / "runs"
+            )
+            runner = BenchmarkRunner(root, AdapterRegistry(), create_root=False)
+            collected = runner.verify_collection(
+                args.run_id, read_document(args.collected)
+            )
+            payload = score_collected_run(
+                collected,
+                truth,
+                expected_run_sha256=collected["run_sha256"],
+            )
+        else:
+            root = Path(args.root).expanduser().resolve() if args.root else (
+                config.ARTIFACTS_DIR / "benchmarks" / "runs"
+            )
+            runner = BenchmarkRunner(root, AdapterRegistry(), create_root=False)
+            if action == "status":
+                payload = runner.status(args.run_id)
+            elif action == "verify":
+                payload = runner.verify(args.run_id)
+            elif action == "collect":
+                payload = runner.collect(args.run_id, read_document(args.submission))
+            else:
+                raise GolemError("benchmark_action_invalid", f"unknown benchmark action: {action}")
+        print(json.dumps(payload, indent=2))
         return
 
     if args.command == "pull":

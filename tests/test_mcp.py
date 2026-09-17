@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -20,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 47
+    assert len(tools) == len(by_name) == 48
 
     expected = {
         "golem_doctor",
@@ -39,6 +40,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_scope_policy",
         "golem_ipc_probe",
         "golem_api_diff",
+        "golem_benchmark",
     }
     assert expected <= by_name.keys()
     assert (
@@ -100,3 +102,60 @@ def test_mcp_api_diff_validation_never_executes_the_plan():
     assert payload["validated"] is True
     assert payload["executed"] is False
     assert payload["required_secret_env_keys"] == ["OTHER_TOKEN", "OWNER_TOKEN"]
+
+
+def test_mcp_benchmark_validates_public_scenario_without_truth_or_execution():
+    scenario = {
+        "schema_version": 1,
+        "id": "mcp-offline-v1",
+        "revision": 1,
+        "track": "harness_coverage",
+        "title": "MCP benchmark validation",
+        "description": "Validate a public device-free benchmark scenario.",
+        "fixture": {
+            "id": "fixture",
+            "bundle_id": "bundle-v1",
+            "bundle_sha256": "a" * 64,
+            "package": "com.example.fixture",
+            "artifacts": [
+                {"id": "apk", "kind": "apk", "path": "fixture.apk", "sha256": "b" * 64}
+            ],
+        },
+        "environment": {
+            "network": "offline",
+            "api_level": 35,
+            "abi": "x86_64",
+            "device_profile": "pixel-7",
+            "locale": "en-US",
+            "clean_snapshot": True,
+            "loopback_only": True,
+        },
+        "budgets": {"wall_seconds": 30, "max_operations": 10, "max_evidence_bytes": 1024},
+        "capabilities": [{"name": "static_analysis", "adapter": "jadx", "required": True}],
+    }
+
+    async def validate(arguments):
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](CallToolRequest(params={
+            "name": "golem_benchmark",
+            "arguments": arguments,
+        }))
+        return json.loads(result.root.content[0].text)
+
+    payload = asyncio.run(validate({"action": "validate_scenario", "scenario": scenario}))
+    assert payload["validated"] is True
+    assert payload["executed"] is False
+    assert payload["verdict"] is None
+
+    async def refuse_truth():
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](CallToolRequest(params={
+            "name": "golem_benchmark",
+            "arguments": {
+                "action": "validate_scenario", "scenario": scenario,
+                "truth": {"secret": True},
+            },
+        }))
+        return result.root.content[0].text
+
+    assert "Additional properties are not allowed" in asyncio.run(refuse_truth())

@@ -250,6 +250,30 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_benchmark",
+                description="Validate public offline benchmark contracts or inspect, verify, and collect an existing trusted-adapter run. This tool cannot execute adapters, access private ground truth, score a run, or produce a vulnerability verdict.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "validate_scenario",
+                                "validate_submission",
+                                "status",
+                                "verify",
+                                "collect",
+                            ],
+                        },
+                        "scenario": {"type": "object"},
+                        "submission": {"type": "object"},
+                        "run_id": {"type": "string"},
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
                 name="golem_job_status",
                 description="Read a long-running Golem job status, result, or structured failure without repeating the operation.",
                 inputSchema={
@@ -912,6 +936,59 @@ def create_mcp_server():
                     from golem.errors import GolemError
                     raise GolemError("api_diff_action_invalid", f"unknown API differential action: {action}")
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_benchmark":
+                from golem import config
+                from golem.benchmark.runner import AdapterRegistry, BenchmarkRunner
+                from golem.benchmark.schema import BenchmarkScenario, BenchmarkSubmission
+                from golem.errors import GolemError
+
+                allowed = {"action", "scenario", "submission", "run_id"}
+                unknown = sorted(set(arguments) - allowed)
+                if unknown:
+                    raise GolemError(
+                        "benchmark_action_invalid",
+                        "benchmark MCP request contains unsupported fields",
+                        context={"fields": unknown},
+                    )
+                action = arguments["action"]
+                if action == "validate_scenario":
+                    scenario = BenchmarkScenario.from_dict(arguments.get("scenario"))
+                    payload = {
+                        "validated": True,
+                        "executed": False,
+                        "scenario_id": scenario.id,
+                        "scenario_sha256": scenario.scenario_hash,
+                        "track": scenario.track,
+                        "capabilities": [item.to_dict() for item in scenario.capabilities],
+                        "verdict": None,
+                    }
+                elif action == "validate_submission":
+                    submission = BenchmarkSubmission.from_dict(arguments.get("submission"))
+                    payload = {
+                        "validated": True,
+                        "executed": False,
+                        "scenario_id": submission.scenario_id,
+                        "scenario_sha256": submission.scenario_hash,
+                        "claims": len(submission.claims),
+                        "chains": len(submission.chains),
+                        "verdict": None,
+                    }
+                elif action in {"status", "verify", "collect"}:
+                    root = config.ARTIFACTS_DIR / "benchmarks" / "runs"
+                    runner = BenchmarkRunner(root, AdapterRegistry(), create_root=False)
+                    run_id = arguments.get("run_id", "")
+                    if action == "status":
+                        payload = runner.status(run_id)
+                    elif action == "verify":
+                        payload = runner.verify(run_id)
+                    else:
+                        payload = runner.collect(run_id, arguments.get("submission"))
+                else:
+                    raise GolemError(
+                        "benchmark_action_invalid", f"unknown benchmark action: {action}"
+                    )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
             if name == "golem_sessions":
                 pool = await _get_pool()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -149,6 +150,26 @@ class ExperimentStore:
     def get(self, experiment_id: str) -> Experiment:
         self._load()
         return self._get_memory(experiment_id)
+
+    def export_snapshot(self) -> dict:
+        """Return a deterministic, read-only ledger snapshot with a full digest."""
+        self._load()
+        payload = {
+            "schema_version": 1,
+            "session": self.session_name,
+            "experiments": [
+                item.to_dict()
+                for item in sorted(self._experiments.values(), key=lambda value: value.id)
+            ],
+        }
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+        return {**payload, "sha256": hashlib.sha256(encoded).hexdigest()}
 
     def _get_memory(self, experiment_id: str) -> Experiment:
         try:

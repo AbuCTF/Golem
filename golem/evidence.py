@@ -30,6 +30,9 @@ class EvidenceItem:
     description: str
     data_path: str | None = None
     metadata: dict = field(default_factory=dict)
+    content_sha256: str | None = None
+    metadata_sha256: str | None = None
+    byte_size: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -40,6 +43,9 @@ class EvidenceItem:
             "description": self.description,
             "data_path": self.data_path,
             "metadata": self.metadata,
+            "content_sha256": self.content_sha256,
+            "metadata_sha256": self.metadata_sha256,
+            "byte_size": self.byte_size,
         }
 
 
@@ -69,9 +75,34 @@ class EvidenceStore:
 
     def _save_index(self) -> None:
         index_path = self._dir / "index.json"
-        index_path.write_text(json.dumps(
-            [item.to_dict() for item in self._items], indent=2,
-        ))
+        temporary = index_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(
+            [item.to_dict() for item in self._items], indent=2, allow_nan=False,
+        ) + "\n")
+        temporary.replace(index_path)
+
+    @staticmethod
+    def _integrity(path: Path, metadata: dict) -> tuple[str, str, int]:
+        content = path.read_bytes()
+        encoded_metadata = json.dumps(
+            metadata,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+        return (
+            hashlib.sha256(content).hexdigest(),
+            hashlib.sha256(encoded_metadata).hexdigest(),
+            len(content),
+        )
+
+    def _seal(self, item: EvidenceItem, path: Path) -> EvidenceItem:
+        content_hash, metadata_hash, byte_size = self._integrity(path, item.metadata)
+        item.content_sha256 = content_hash
+        item.metadata_sha256 = metadata_hash
+        item.byte_size = byte_size
+        return item
 
     def _next_id(self, evidence_type: str) -> str:
         self._counter += 1
@@ -87,7 +118,7 @@ class EvidenceStore:
             filepath = self._dir / filename
             filepath.write_bytes(png_bytes)
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="screenshot", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath),
@@ -96,7 +127,7 @@ class EvidenceStore:
                     "sha256": hashlib.sha256(png_bytes).hexdigest()[:16],
                     **metadata,
                 },
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             log.debug("evidence: screenshot %s (%d bytes)", eid, len(png_bytes))
@@ -112,12 +143,12 @@ class EvidenceStore:
             filepath = self._dir / filename
             filepath.write_text(json.dumps(flows, indent=2, default=str))
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="traffic", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath),
                 metadata={"flow_count": len(flows), **metadata},
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             return item
@@ -132,12 +163,12 @@ class EvidenceStore:
             filepath = self._dir / filename
             filepath.write_text(json.dumps(messages, indent=2, default=str))
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="frida", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath),
                 metadata={"script": script, "message_count": len(messages), **metadata},
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             return item
@@ -152,12 +183,12 @@ class EvidenceStore:
             filepath = self._dir / filename
             filepath.write_text(f"$ {command}\n{output}")
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="shell", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath),
                 metadata={"command": command, **metadata},
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             return item
@@ -172,11 +203,11 @@ class EvidenceStore:
             filepath = self._dir / filename
             filepath.write_text(elements_text)
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="observe", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath), metadata=metadata,
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             return item
@@ -194,11 +225,11 @@ class EvidenceStore:
             else:
                 filepath.write_text(data)
 
-            item = EvidenceItem(
+            item = self._seal(EvidenceItem(
                 id=eid, type="custom", timestamp=time.time(),
                 session=self.session_name, description=description,
                 data_path=str(filepath), metadata=metadata,
-            )
+            ), filepath)
             self._items.append(item)
             self._save_index()
             return item
@@ -227,6 +258,51 @@ class EvidenceStore:
         if item.type == "screenshot":
             return path.read_bytes()
         return path.read_text()
+
+    def verify(self, evidence_id: str) -> dict:
+        """Recompute a sealed evidence item's content and metadata integrity."""
+        from golem.errors import GolemError
+
+        item = self.get(evidence_id)
+        if item is None or item.data_path is None:
+            raise GolemError(
+                "evidence_not_found",
+                f"evidence item does not exist: {evidence_id}",
+            )
+        if item.content_sha256 is None or item.metadata_sha256 is None or item.byte_size is None:
+            raise GolemError(
+                "evidence_integrity_unpinned",
+                f"evidence item predates full integrity metadata: {evidence_id}",
+            )
+        path = Path(item.data_path)
+        if path.is_symlink():
+            raise GolemError("evidence_integrity_failed", "evidence path cannot be a symlink")
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(self._dir.resolve(strict=True))
+        except (OSError, ValueError) as exc:
+            raise GolemError(
+                "evidence_integrity_failed",
+                "evidence path is missing or outside its session store",
+            ) from exc
+        content_hash, metadata_hash, byte_size = self._integrity(resolved, item.metadata)
+        if (
+            content_hash != item.content_sha256
+            or metadata_hash != item.metadata_sha256
+            or byte_size != item.byte_size
+        ):
+            raise GolemError(
+                "evidence_integrity_failed",
+                f"evidence integrity check failed: {evidence_id}",
+            )
+        return {
+            "session": item.session,
+            "evidence_id": item.id,
+            "content_sha256": content_hash,
+            "metadata_sha256": metadata_hash,
+            "byte_size": byte_size,
+            "verified": True,
+        }
 
     @property
     def count(self) -> int:

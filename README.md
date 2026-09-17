@@ -104,6 +104,9 @@ golem scope test-phone apply ./scope.json --json
 golem ipc test-phone probe --spec ./provider-query.json --json
 golem api-diff test-phone validate --plan ./ownership.json --json
 golem api-diff test-phone run --plan ./ownership.json --json
+golem benchmark validate-scenario ./scenario.json
+golem benchmark validate-submission ./submission.json
+golem benchmark verify run-123 --root ./benchmark-runs
 golem close test-phone
 golem destroy test-phone
 
@@ -118,6 +121,8 @@ For autonomous testing, bind the session to a short-lived authorization
 manifest first. See [scope policy](docs/scope-policy.md).
 For bounded control/mutant authorization checks against a loopback fixture, see
 [local API differential testing](docs/api-differential.md).
+For hash-bound harness and agent evaluation against synthetic offline
+fixtures, see [offline Android security benchmarks](docs/benchmark.md).
 
 #### Direct Client
 
@@ -255,7 +260,8 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Cross-UID IPC** | Typed Activity, Service, Receiver, and read-only Provider probes from a separate unprivileged app identity |
 | **Multi-session** | Parallel observe/screenshot/action, SessionGroup, cross-account testing |
 | **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
-| **MCP server** | 43 acquisition, analysis, experiment, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
+| **Offline benchmarks** | Strict public scenarios and submissions, closed trusted-adapter runs, hash-bound provenance, private deterministic scoring, parent deduplication, and evidence-backed chains |
+| **MCP server** | 48 acquisition, analysis, experiment, benchmark, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
 | **JSON-RPC daemon** | Local Unix socket server (loopback TCP fallback on Windows) for persistent session management |
 | **BBP bridge** | GolemHuntSession for bug-bounty harness integration |
 

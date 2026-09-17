@@ -185,6 +185,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_scope_policy`
 - `golem_ipc_probe`
 - `golem_api_diff`
+- `golem_benchmark`
 
 Static and target tools return bounded summaries by default, including counts,
 top candidates, and absolute paths to the complete JSON artifacts. Set `full`
@@ -223,3 +224,9 @@ exact loopback origin/path/method, and every referenced secret
 environment-variable name. The
 tool does not follow redirects or infer a vulnerability from a difference. See
 [Local API differential testing](api-differential.md).
+
+Use `golem_benchmark` to validate public scenario/submission contracts and to
+inspect, verify, or collect a previously prepared trusted offline benchmark
+run. The MCP surface cannot execute adapters, accept ground truth, score a run,
+or produce a vulnerability verdict. Private evaluation is an explicit offline
+CLI step. See [Offline Android security benchmarks](benchmark.md).

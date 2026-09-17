@@ -50,3 +50,15 @@ def test_concurrent_experiment_stores_preserve_both_workers(tmp_path):
         experiment_a.id,
         experiment_b.id,
     }
+
+
+def test_experiment_snapshot_is_stable_and_changes_with_ledger(tmp_path):
+    store = ExperimentStore("target", base_dir=tmp_path)
+    experiment = store.start("candidate", "typed input reaches marker")
+    before = store.export_snapshot()
+    assert before == store.export_snapshot()
+    assert len(before["sha256"]) == 64
+
+    store.record(experiment.id, "observation", "marker unchanged")
+    after = store.export_snapshot()
+    assert after["sha256"] != before["sha256"]
