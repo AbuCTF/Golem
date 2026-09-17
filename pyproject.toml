@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "golem"
-version = "0.6.1"
+version = "0.7.0"
 description = "Agent-driven Android emulation and instrumentation harness"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -31,6 +31,15 @@ mcp = [
 static = [
     "apkid",
 ]
+play = [
+    "gplaydl>=4.2,<5",
+]
+all = [
+    "apkid",
+    "gplaydl>=4.2,<5",
+    "mcp>=1.0,<2",
+    "mitmproxy>=10.0",
+]
 
 [project.scripts]
 golem = "golem.cli:main"
@@ -38,3 +47,6 @@ golem-mcp = "golem.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["golem*"]
+
+[tool.setuptools.package-data]
+"golem.frida_scripts" = ["*.js"]

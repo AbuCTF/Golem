@@ -1,21 +1,27 @@
-"""Static analysis pipeline — APK decompilation, secrets extraction, endpoint discovery.
+"""Static analysis pipeline for base and split APK sets.
 
-Pipeline stages: APKiD (packer/obfuscation detect) → apktool (resources/manifest) →
-jadx (Java source) → secrets scan → endpoint extraction → manifest analysis.
+The output is an attack-surface inventory, not a vulnerability verdict. Every
+review signal retains a source location so an agent can verify it instead of
+turning pattern matches into unsupported findings.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
-import subprocess
+import shutil
+import time
+from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from golem import config
+from golem.errors import GolemError
+from golem.runner import executable, run
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +29,7 @@ log = logging.getLogger(__name__)
 @dataclass
 class APKAnalysis:
     apk_path: str
+    apk_paths: list[str] = field(default_factory=list)
     package_name: str | None = None
     version: str | None = None
     min_sdk: int | None = None
@@ -38,9 +45,16 @@ class APKAnalysis:
     secrets: list[dict] = field(default_factory=list)
     webview_bridges: list[str] = field(default_factory=list)
     native_libs: list[str] = field(default_factory=list)
+    sdk_packages: list[str] = field(default_factory=list)
+    application_flags: dict = field(default_factory=dict)
+    review_signals: list[dict] = field(default_factory=list)
+    stages: list[dict] = field(default_factory=list)
+    source_files_scanned: int = 0
+    report_path: str | None = None
     packer_info: dict | None = None
     source_dir: Path | None = None
     resources_dir: Path | None = None
+    split_resource_dirs: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if v}
@@ -61,118 +75,306 @@ class APKAnalysis:
         lines.append(f"secrets: {len(self.secrets)}")
         lines.append(f"webview bridges: {len(self.webview_bridges)}")
         lines.append(f"native libs: {len(self.native_libs)}")
+        lines.append(f"review signals: {len(self.review_signals)}")
+        incomplete = [stage["name"] for stage in self.stages if stage["status"] != "ok"]
+        if incomplete:
+            lines.append(f"incomplete stages: {', '.join(incomplete)}")
         return "\n".join(lines)
+
+    def agent_summary(self, *, limit: int = 25) -> dict:
+        """Return a bounded MCP/agent payload while preserving full results on disk."""
+        return {
+            "ok": True,
+            "package_name": self.package_name,
+            "version": self.version,
+            "apk_paths": self.apk_paths,
+            "report_path": self.report_path,
+            "source_dir": str(self.source_dir) if self.source_dir else None,
+            "resources_dir": str(self.resources_dir) if self.resources_dir else None,
+            "split_resource_dirs": self.split_resource_dirs,
+            "counts": {
+                "permissions": len(self.permissions),
+                "exported_components": len(self.exported_components),
+                "deep_links": len(self.deep_links),
+                "endpoints": len(self.endpoints),
+                "secret_locations": len(self.secrets),
+                "webview_bridges": len(self.webview_bridges),
+                "native_libraries": len(self.native_libs),
+                "review_signals": len(self.review_signals),
+                "source_files_scanned": self.source_files_scanned,
+                "first_party_review_signals": sum(
+                    item.get("origin") == "first-party" for item in self.review_signals
+                ),
+            },
+            "application_flags": self.application_flags,
+            "stages": self.stages,
+            "top_exported_components": self.exported_components[:limit],
+            "top_deep_links": self.deep_links[:limit],
+            "top_review_signals": self.review_signals[:limit],
+            "truncated": {
+                "exported_components": len(self.exported_components) > limit,
+                "deep_links": len(self.deep_links) > limit,
+                "review_signals": len(self.review_signals) > limit,
+            },
+        }
 
 
 async def analyze_apk(apk_path: str, *, output_dir: str | None = None) -> APKAnalysis:
-    """Run the full static analysis pipeline on an APK."""
-    apk = Path(apk_path)
-    if not apk.exists():
-        raise FileNotFoundError(f"APK not found: {apk_path}")
+    """Backward-compatible wrapper for analyzing one APK."""
+    return await analyze_apks([apk_path], output_dir=output_dir)
 
+
+async def analyze_apks(
+    apk_paths: list[str], *, output_dir: str | None = None
+) -> APKAnalysis:
+    """Run static analysis over a complete base/split install set."""
+    if not apk_paths:
+        raise GolemError("apk_set_empty", "at least one APK is required")
+    apks = [Path(path).expanduser().resolve() for path in apk_paths]
+    missing = [str(path) for path in apks if not path.is_file()]
+    if missing:
+        raise GolemError(
+            "apk_missing",
+            "one or more APK files do not exist",
+            context={"missing": missing},
+        )
+
+    apk = apks[0]
+
+    input_digest = _hash_inputs(apks)
     if output_dir:
         out = Path(output_dir)
     else:
-        out = config.ARTIFACTS_DIR / apk.stem
+        out = config.ARTIFACTS_DIR / f"{apk.stem}-{input_digest[:12]}"
     out.mkdir(parents=True, exist_ok=True)
 
-    analysis = APKAnalysis(apk_path=str(apk))
+    analysis = APKAnalysis(
+        apk_path=str(apk),
+        apk_paths=[str(path) for path in apks],
+    )
+    from golem.acquire import inspect_apk
+    base_metadata = inspect_apk(apk)
+    analysis.package_name = base_metadata.package_name
+    analysis.version = base_metadata.version_name
+    analysis.min_sdk = base_metadata.min_sdk
+    analysis.target_sdk = base_metadata.target_sdk
+    input_manifest = out / "inputs.json"
+    expected_inputs = {"apks": [str(path) for path in apks], "digest": input_digest}
+    if input_manifest.exists():
+        try:
+            prior_inputs = json.loads(input_manifest.read_text())
+        except (json.JSONDecodeError, OSError):
+            prior_inputs = None
+        if prior_inputs != expected_inputs:
+            raise GolemError(
+                "analysis_cache_mismatch",
+                f"{out} contains analysis for a different APK set",
+                hints=["Choose a fresh output directory or remove the stale Golem analysis directory."],
+                context={"expected": expected_inputs, "observed": prior_inputs},
+            )
+    else:
+        input_manifest.write_text(json.dumps(expected_inputs, indent=2) + "\n")
 
     # Run stages concurrently where possible
     await asyncio.gather(
-        _run_apktool(apk, out, analysis),
-        _run_jadx(apk, out, analysis),
+        _run_apktool_set(apks, out, analysis),
+        _run_jadx(apks, out, analysis),
         _run_apkid(apk, analysis),
     )
 
-    # Post-decompile analysis (needs jadx output)
-    if analysis.source_dir and analysis.source_dir.exists():
-        await asyncio.gather(
-            _scan_secrets(analysis.source_dir, analysis),
-            _scan_endpoints(analysis.source_dir, analysis),
-            _scan_webview_bridges(analysis.source_dir, analysis),
-        )
+    # Scan JADX Java and apktool Smali together. The Smali pass preserves
+    # visibility when JADX cannot reconstruct an obfuscated or malformed method.
+    if analysis.source_dir or analysis.resources_dir:
+        await _scan_sources(out, analysis)
 
-    # Parse manifest (needs apktool output)
-    if analysis.resources_dir:
-        manifest = analysis.resources_dir / "AndroidManifest.xml"
+    _inventory_native_libs(apks, analysis)
+
+    # Merge the base and dynamic/config split manifests. Every exported entry
+    # retains its source manifest so agents can reproduce the exact surface.
+    resource_dirs = ([analysis.resources_dir] if analysis.resources_dir else []) + [
+        Path(path) for path in analysis.split_resource_dirs
+    ]
+    for resource_dir in resource_dirs:
+        manifest = resource_dir / "AndroidManifest.xml"
         if manifest.exists():
             _parse_manifest(manifest, analysis)
 
     report_path = out / "analysis.json"
+    analysis.report_path = str(report_path)
     report_path.write_text(json.dumps(analysis.to_dict(), indent=2, default=str))
+    _write_review_guide(out / "review.md", analysis)
     log.info("analysis saved to %s", report_path)
 
     return analysis
 
 
+async def _run_apktool_set(
+    apks: list[Path], out: Path, analysis: APKAnalysis
+) -> None:
+    """Decode the base plus every split manifest/Smali tree."""
+    await _run_apktool(apks[0], out, analysis)
+    if len(apks) == 1 or not _cmd_exists("apktool"):
+        return
+
+    split_root = out / "apktool-splits"
+    complete = split_root / ".golem-complete"
+    expected_dirs = [
+        split_root / f"{index:03d}-{_safe_stage_name(apk.stem)}"
+        for index, apk in enumerate(apks[1:], 1)
+    ]
+    if complete.exists() and all(path.is_dir() for path in expected_dirs):
+        analysis.split_resource_dirs = [str(path) for path in expected_dirs]
+        analysis.stages.append({
+            "name": "apktool-splits",
+            "status": "ok",
+            "cached": True,
+            "decoded": len(expected_dirs),
+        })
+        return
+    if split_root.exists():
+        log.warning("removing incomplete apktool split stage at %s", split_root)
+        shutil.rmtree(split_root)
+    split_root.mkdir(parents=True)
+
+    semaphore = asyncio.Semaphore(4)
+
+    async def decode(apk: Path, destination: Path) -> dict:
+        async with semaphore:
+            result = await _run_with_progress(
+                f"apktool:{apk.name}",
+                ["apktool", "d", str(apk), "-o", str(destination), "-f"],
+                check=False,
+                timeout=600,
+            )
+        return {
+            "apk": str(apk),
+            "output": str(destination),
+            "returncode": result.returncode,
+            "stderr_tail": result.stderr[-1000:],
+        }
+
+    started = time.monotonic()
+    results = await asyncio.gather(*(
+        decode(apk, destination)
+        for apk, destination in zip(apks[1:], expected_dirs, strict=True)
+    ))
+    successful = [
+        result for result in results
+        if result["returncode"] == 0 and Path(result["output"]).is_dir()
+    ]
+    analysis.split_resource_dirs = [result["output"] for result in successful]
+    failed = [result for result in results if result not in successful]
+    if not failed:
+        complete.write_text("ok\n")
+    analysis.stages.append({
+        "name": "apktool-splits",
+        "status": "ok" if not failed else "warnings",
+        "duration_seconds": round(time.monotonic() - started, 2),
+        "decoded": len(successful),
+        "failed": failed,
+    })
+
+
 async def _run_apktool(apk: Path, out: Path, analysis: APKAnalysis) -> None:
     """Decompile resources and manifest with apktool."""
     apktool_dir = out / "apktool"
-    if apktool_dir.exists():
+    complete = apktool_dir / ".golem-complete"
+    if complete.exists():
         log.debug("apktool output exists, skipping")
         analysis.resources_dir = apktool_dir
+        analysis.stages.append({"name": "apktool", "status": "ok", "cached": True})
         return
+    if apktool_dir.exists():
+        log.warning("removing incomplete apktool stage at %s", apktool_dir)
+        shutil.rmtree(apktool_dir)
 
     if not _cmd_exists("apktool"):
         log.warning("apktool not found, skipping resource decompilation")
+        analysis.stages.append({"name": "apktool", "status": "missing", "hint": "install apktool"})
         return
 
-    proc = await asyncio.create_subprocess_exec(
-        "apktool", "d", str(apk), "-o", str(apktool_dir), "-f",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    started = time.monotonic()
+    result = await _run_with_progress(
+        "apktool",
+        ["apktool", "d", str(apk), "-o", str(apktool_dir), "-f"],
+        check=False,
+        timeout=600,
     )
-    _, err = await proc.communicate()
-    if proc.returncode != 0:
-        log.warning("apktool failed: %s", err.decode()[:200])
+    if result.returncode != 0:
+        log.warning("apktool failed: %s", result.stderr[:200])
+        analysis.stages.append({
+            "name": "apktool", "status": "failed",
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "stderr_tail": result.stderr[-1000:],
+        })
         return
 
     analysis.resources_dir = apktool_dir
+    complete.write_text("ok\n")
+    analysis.stages.append({
+        "name": "apktool", "status": "ok",
+        "duration_seconds": round(time.monotonic() - started, 2),
+    })
     log.info("apktool decompiled to %s", apktool_dir)
 
 
-async def _run_jadx(apk: Path, out: Path, analysis: APKAnalysis) -> None:
-    """Decompile to Java source with jadx."""
+def _safe_stage_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value)[:120] or "split"
+
+
+async def _run_jadx(apks: list[Path], out: Path, analysis: APKAnalysis) -> None:
+    """Decompile all base and split DEX files into one searchable tree."""
     jadx_dir = out / "jadx"
-    if jadx_dir.exists():
+    complete = jadx_dir / ".golem-complete"
+    if complete.exists():
         log.debug("jadx output exists, skipping")
         analysis.source_dir = jadx_dir
+        analysis.stages.append({"name": "jadx", "status": "ok", "cached": True})
         return
+    if jadx_dir.exists():
+        log.warning("removing incomplete jadx stage at %s", jadx_dir)
+        shutil.rmtree(jadx_dir)
 
     if not _cmd_exists("jadx"):
         log.warning("jadx not found, skipping source decompilation")
+        analysis.stages.append({"name": "jadx", "status": "missing", "hint": "install jadx"})
         return
 
-    proc = await asyncio.create_subprocess_exec(
-        "jadx", str(apk), "-d", str(jadx_dir),
-        "--no-res", "--threads-count", "4",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    started = time.monotonic()
+    result = await _run_with_progress(
+        "jadx",
+        ["jadx", *[str(apk) for apk in apks], "-d", str(jadx_dir),
+         "--no-res", "--threads-count", "4"],
+        check=False,
+        timeout=1800,
     )
-    _, err = await proc.communicate()
-    if proc.returncode != 0:
-        log.warning("jadx had warnings: %s", err.decode()[:200])
+    status = "ok" if result.returncode == 0 else "warnings"
+    if result.returncode != 0:
+        log.warning("jadx had warnings: %s", result.stderr[:200])
 
     analysis.source_dir = jadx_dir
+    if jadx_dir.exists() and any(jadx_dir.rglob("*.java")):
+        complete.write_text("ok\n")
+    analysis.stages.append({
+        "name": "jadx", "status": status,
+        "duration_seconds": round(time.monotonic() - started, 2),
+        "stderr_tail": result.stderr[-1000:] if result.stderr else "",
+    })
     log.info("jadx decompiled to %s", jadx_dir)
 
 
 async def _run_apkid(apk: Path, analysis: APKAnalysis) -> None:
     """Detect packers, obfuscators, and protections with APKiD."""
     if not _cmd_exists("apkid"):
+        analysis.stages.append({"name": "apkid", "status": "missing", "hint": "install apkid"})
         return
 
-    proc = await asyncio.create_subprocess_exec(
-        "apkid", "-j", str(apk),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    out, _ = await proc.communicate()
+    result = await run(["apkid", "-j", str(apk)], check=False, timeout=300)
     try:
-        analysis.packer_info = json.loads(out.decode())
+        analysis.packer_info = json.loads(result.stdout)
+        analysis.stages.append({"name": "apkid", "status": "ok"})
     except json.JSONDecodeError:
-        pass
+        analysis.stages.append({"name": "apkid", "status": "failed"})
 
 
 # ── Secret patterns ──
@@ -191,25 +393,349 @@ _SECRET_PATTERNS = [
 ]
 
 _COMPILED_SECRETS = [(re.compile(p, re.IGNORECASE), label) for p, label in _SECRET_PATTERNS]
+_COMBINED_SECRET_PATTERN = re.compile(
+    "|".join(f"(?P<S{index}>{pattern})" for index, (pattern, _) in enumerate(_SECRET_PATTERNS)),
+    re.IGNORECASE,
+)
 
 
-async def _scan_secrets(source_dir: Path, analysis: APKAnalysis) -> None:
-    """Scan decompiled source for hardcoded secrets."""
-    java_files = list(source_dir.rglob("*.java"))
-    for jf in java_files:
+_REVIEW_PATTERNS = [
+    ("code-loading", "DexClassLoader", r"\bDexClassLoader\b", "high", "Trace whether an attacker controls a writable DEX/JAR path."),
+    ("code-loading", "PathClassLoader", r"\bPathClassLoader\b", "medium", "Review the origin and integrity of every class path."),
+    ("code-loading", "InMemoryDexClassLoader", r"\bInMemoryDexClassLoader\b", "high", "Trace the bytes supplied to the in-memory loader."),
+    ("native-loading", "System.load", r"(?:\bSystem\.load\s*\(|Ljava/lang/System;->load\()", "high", "Check whether the absolute library path can be influenced."),
+    ("native-loading", "System.loadLibrary", r"(?:\bSystem\.loadLibrary\s*\(|Ljava/lang/System;->loadLibrary\()", "medium", "Map JNI entry points and untrusted native inputs."),
+    ("command-execution", "Runtime.exec", r"(?:Runtime\.getRuntime\s*\(\)\.exec\s*\(|Ljava/lang/Runtime;->exec\()", "high", "Trace every argument to the process boundary."),
+    ("command-execution", "ProcessBuilder", r"(?:\bProcessBuilder\s*\(|Ljava/lang/ProcessBuilder;-><init>\()", "high", "Trace command and environment construction."),
+    ("archive", "ZipInputStream", r"\b(?:ZipInputStream|ZipFile)\b", "medium", "Verify canonical-path containment for extracted entries."),
+    ("serialization", "ObjectInputStream", r"\bObjectInputStream\b", "high", "Check whether serialized bytes cross a trust boundary."),
+    ("webview", "JavascriptInterface", r"\baddJavascriptInterface\s*\(|@JavascriptInterface|Landroid/webkit/JavascriptInterface;", "high", "Map bridge methods to every URL the WebView can load."),
+    ("webview", "JavaScript enabled", r"setJavaScriptEnabled\s*\(\s*true\s*\)", "medium", "Review navigation controls and bridge exposure."),
+    ("webview", "universal file URL access", r"setAllowUniversalAccessFromFileURLs\s*\(\s*true\s*\)", "high", "Check file-origin content for network and local-file access."),
+    ("tls", "hostname verifier", r"HostnameVerifier|setHostnameVerifier\s*\(", "medium", "Confirm hostname verification cannot be disabled in production."),
+    ("tls", "custom trust manager", r"X509TrustManager|checkServerTrusted\s*\(", "medium", "Inspect production trust decisions and pinning fallbacks."),
+    ("storage", "external file write", r"getExternalStorageDirectory|getExternalFilesDir|getExternalCacheDir", "medium", "Trace integrity-sensitive files stored outside internal storage."),
+    ("database", "raw SQL", r"\b(?:rawQuery|execSQL)\s*\(", "medium", "Check whether untrusted values are concatenated into SQL."),
+    ("ipc", "Parcelable input", r"getParcelableExtra|getSerializableExtra", "medium", "Review exported component inputs and class-loader handling."),
+    ("ipc", "URI permission grant", r"FLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION", "medium", "Verify the granted URI and recipient are constrained."),
+    ("pending-intent", "mutable PendingIntent", r"FLAG_MUTABLE|PendingIntent\.get", "medium", "Review mutability, explicit targets, and attacker-controlled fill-in intents."),
+]
+_COMPILED_REVIEW_PATTERNS = [
+    (category, name, re.compile(pattern), priority, guidance)
+    for category, name, pattern, priority, guidance in _REVIEW_PATTERNS
+]
+_COMBINED_REVIEW_PATTERN = re.compile("|".join(
+    f"(?P<R{index}>{pattern.pattern})"
+    for index, (_, _, pattern, _, _) in enumerate(_COMPILED_REVIEW_PATTERNS)
+))
+
+
+async def _scan_sources(source_dir: Path, analysis: APKAnalysis) -> None:
+    """Collect source-linked signals using ripgrep acceleration when available."""
+    started = time.monotonic()
+    accelerator = "python"
+    if executable("rg"):
         try:
-            content = jf.read_text(errors="replace")
-        except Exception:
+            await _scan_sources_ripgrep(source_dir, analysis)
+            accelerator = "ripgrep"
+        except GolemError as exc:
+            log.warning("ripgrep source scan failed, using Python fallback: %s", exc)
+            _clear_source_scan_results(analysis)
+            await asyncio.to_thread(_scan_sources_python, source_dir, analysis)
+            accelerator = "python-fallback"
+    else:
+        await asyncio.to_thread(_scan_sources_python, source_dir, analysis)
+
+    _sort_review_signals(analysis)
+    analysis.stages.append({
+        "name": "source-scan",
+        "status": "ok",
+        "accelerator": accelerator,
+        "duration_seconds": round(time.monotonic() - started, 2),
+        "files": analysis.source_files_scanned,
+        "signals": len(analysis.review_signals),
+    })
+    log.info(
+        "source scan: %d files, %d endpoints, %d secret locations, %d review signals (%s)",
+        analysis.source_files_scanned,
+        len(analysis.endpoints),
+        len(analysis.secrets),
+        len(analysis.review_signals),
+        accelerator,
+    )
+
+
+def _scan_sources_python(source_dir: Path, analysis: APKAnalysis) -> None:
+    """Portable source scanner used when ripgrep is absent or fails."""
+    endpoints: set[str] = set()
+    signals: set[tuple[str, str, int]] = set()
+    sdk_packages: set[str] = set()
+    code_files = [*source_dir.rglob("*.java"), *source_dir.rglob("*.smali")]
+    analysis.source_files_scanned = len(code_files)
+
+    for source_file in code_files:
+        try:
+            content = source_file.read_text(errors="replace")
+        except OSError:
             continue
+        relative = str(source_file.relative_to(source_dir))
+        newline_offsets: list[int] | None = None
+        origin = _classify_origin(relative, analysis.package_name)
+
+        def line_number(offset: int, source: str = content) -> int:
+            nonlocal newline_offsets
+            if newline_offsets is None:
+                newline_offsets = [match.start() for match in re.finditer("\n", source)]
+            return bisect_right(newline_offsets, offset) + 1
+
+        parts = Path(relative).parts
+        if "sources" in parts:
+            index = parts.index("sources")
+            package_parts = parts[index + 1:index + 4]
+            if len(package_parts) >= 2:
+                sdk_packages.add(".".join(package_parts).removesuffix(".java"))
+
+        for match in _COMBINED_SECRET_PATTERN.finditer(content):
+            index = int(match.lastgroup[1:])
+            pattern, label = _COMPILED_SECRETS[index]
+            focused = pattern.search(match.group())
+            candidate = (
+                focused.group(1)
+                if focused and focused.lastindex
+                else match.group()
+            )
+            analysis.secrets.append({
+                "type": label,
+                "preview": _redact(candidate),
+                "sha256": hashlib.sha256(candidate.encode()).hexdigest(),
+                "file": relative,
+                "line": line_number(match.start()),
+                "note": "Inspect the source location to validate; the report intentionally redacts values.",
+            })
+
+        for match in _COMBINED_ENDPOINT_PATTERN.finditer(content):
+            url = match.group().strip("\"'").rstrip('")},;')
+            if url not in endpoints and not _is_boilerplate_url(url):
+                endpoints.add(url)
+                analysis.endpoints.append(url)
+
+        if "@JavascriptInterface" in content:
+            bridge_pattern = re.compile(
+                r'@JavascriptInterface\s+.*?(?:public\s+)?(\w+\s+\w+)\s*\(',
+                re.DOTALL,
+            )
+            for match in bridge_pattern.finditer(content):
+                analysis.webview_bridges.append(f"{relative}:{match.group(1)}")
+
+        for match in _COMBINED_REVIEW_PATTERN.finditer(content):
+            index = int(match.lastgroup[1:])
+            category, name, _, priority, guidance = _COMPILED_REVIEW_PATTERNS[index]
+            line = line_number(match.start())
+            key = (name, relative, line)
+            if key in signals:
+                continue
+            signals.add(key)
+            analysis.review_signals.append({
+                "category": category,
+                "signal": name,
+                "priority": priority,
+                "origin": origin,
+                "file": relative,
+                "line": line,
+                "guidance": guidance,
+            })
+
+    analysis.sdk_packages = sorted(sdk_packages)
+
+
+async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None:
+    """Use ripgrep JSON output to scan large source trees efficiently."""
+    secret_pattern = "|".join(f"(?:{pattern})" for pattern, _ in _SECRET_PATTERNS)
+    endpoint_pattern = "|".join(f"(?:{pattern.pattern})" for pattern in _ENDPOINT_PATTERNS)
+    review_pattern = "|".join(
+        f"(?:{pattern.pattern})" for _, _, pattern, _, _ in _COMPILED_REVIEW_PATTERNS
+    )
+
+    async def search(pattern: str, *, ignore_case: bool = False):
+        command = [
+            "rg", "--json", "--no-messages",
+            "--glob", "*.java", "--glob", "*.smali",
+            "--threads", "4", "--regexp", pattern,
+        ]
+        if ignore_case:
+            command.insert(-2, "--ignore-case")
+        command.append(str(source_dir))
+        result = await run(command, check=False, timeout=600)
+        if result.returncode not in {0, 1}:
+            raise GolemError(
+                "source_scan_failed",
+                "ripgrep failed while scanning decompiled source",
+                context=result.to_dict(),
+            )
+        return list(_parse_rg_matches(result.stdout, source_dir))
+
+    files_result, secret_matches, endpoint_matches, review_matches = await asyncio.gather(
+        run(
+            ["rg", "--files", "--glob", "*.java", "--glob", "*.smali", str(source_dir)],
+            check=False,
+            timeout=300,
+        ),
+        search(secret_pattern, ignore_case=True),
+        search(endpoint_pattern, ignore_case=True),
+        search(review_pattern),
+    )
+    if files_result.returncode not in {0, 1}:
+        raise GolemError(
+            "source_scan_failed",
+            "ripgrep failed while enumerating decompiled source",
+            context=files_result.to_dict(),
+        )
+    files = [Path(line) for line in files_result.stdout.splitlines() if line]
+    analysis.source_files_scanned = len(files)
+    analysis.sdk_packages = _sdk_packages_from_paths(files, source_dir)
+
+    seen_secrets: set[tuple[str, str, int, str]] = set()
+    for relative, line, matched in secret_matches:
         for pattern, label in _COMPILED_SECRETS:
-            for match in pattern.finditer(content):
+            focused = pattern.search(matched)
+            if not focused:
+                continue
+            candidate = focused.group(1) if focused.lastindex else focused.group()
+            digest = hashlib.sha256(candidate.encode()).hexdigest()
+            key = (label, relative, line, digest)
+            if key not in seen_secrets:
+                seen_secrets.add(key)
                 analysis.secrets.append({
                     "type": label,
-                    "value": match.group()[:100],
-                    "file": str(jf.relative_to(source_dir)),
-                    "line": content[:match.start()].count("\n") + 1,
+                    "preview": _redact(candidate),
+                    "sha256": digest,
+                    "file": relative,
+                    "line": line,
+                    "note": "Inspect the source location to validate; the report intentionally redacts values.",
                 })
-    log.info("secrets scan: %d findings in %d files", len(analysis.secrets), len(java_files))
+            break
+
+    endpoints: set[str] = set()
+    for _, _, matched in endpoint_matches:
+        url = matched.strip("\"'").rstrip('")},;')
+        if url not in endpoints and not _is_boilerplate_url(url):
+            endpoints.add(url)
+            analysis.endpoints.append(url)
+
+    seen_signals: set[tuple[str, str, int]] = set()
+    bridge_files: set[str] = set()
+    for relative, line, matched in review_matches:
+        for category, name, pattern, priority, guidance in _COMPILED_REVIEW_PATTERNS:
+            if not pattern.search(matched):
+                continue
+            key = (name, relative, line)
+            if key not in seen_signals:
+                seen_signals.add(key)
+                analysis.review_signals.append({
+                    "category": category,
+                    "signal": name,
+                    "priority": priority,
+                    "origin": _classify_origin(relative, analysis.package_name),
+                    "file": relative,
+                    "line": line,
+                    "guidance": guidance,
+                })
+            if name == "JavascriptInterface":
+                bridge_files.add(relative)
+            break
+
+    bridge_pattern = re.compile(
+        r'@JavascriptInterface\s+.*?(?:public\s+)?(\w+\s+\w+)\s*\(', re.DOTALL
+    )
+    for relative in bridge_files:
+        try:
+            content = (source_dir / relative).read_text(errors="replace")
+        except OSError:
+            continue
+        for match in bridge_pattern.finditer(content):
+            analysis.webview_bridges.append(f"{relative}:{match.group(1)}")
+
+
+def _parse_rg_matches(output: str, source_dir: Path):
+    for raw_line in output.splitlines():
+        try:
+            event = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "match":
+            continue
+        data = event["data"]
+        path_text = data.get("path", {}).get("text")
+        if not path_text:
+            continue
+        path = Path(path_text)
+        try:
+            relative = str(path.relative_to(source_dir))
+        except ValueError:
+            relative = str(path)
+        line = int(data.get("line_number") or 0)
+        for submatch in data.get("submatches", []):
+            matched = submatch.get("match", {}).get("text")
+            if matched:
+                yield relative, line, matched
+
+
+def _sdk_packages_from_paths(files: list[Path], source_dir: Path) -> list[str]:
+    packages: set[str] = set()
+    for path in files:
+        try:
+            parts = path.relative_to(source_dir).parts
+        except ValueError:
+            parts = path.parts
+        if "sources" not in parts:
+            continue
+        index = parts.index("sources")
+        package_parts = parts[index + 1:index + 4]
+        if len(package_parts) >= 2:
+            packages.add(".".join(package_parts).removesuffix(".java"))
+    return sorted(packages)
+
+
+def _classify_origin(relative: str, package_name: str | None) -> str:
+    """Classify JADX or apktool paths without trusting package-name substrings."""
+    if not package_name:
+        return "dependency"
+    normalized = "/" + relative.replace("\\", "/").lstrip("/")
+    package_path = package_name.replace(".", "/")
+    if f"/sources/{package_path}/" in normalized:
+        return "first-party"
+    return (
+        "first-party"
+        if re.search(rf"/smali(?:_[^/]+)?/{re.escape(package_path)}/", normalized)
+        else "dependency"
+    )
+
+
+def _sort_review_signals(analysis: APKAnalysis) -> None:
+    priority_order = {"high": 0, "medium": 1, "low": 2}
+    analysis.review_signals.sort(key=lambda item: (
+        item.get("origin") != "first-party",
+        priority_order.get(item["priority"], 9),
+        item["category"],
+        item["file"],
+        item["line"],
+    ))
+
+
+def _clear_source_scan_results(analysis: APKAnalysis) -> None:
+    analysis.endpoints.clear()
+    analysis.secrets.clear()
+    analysis.webview_bridges.clear()
+    analysis.sdk_packages.clear()
+    analysis.review_signals.clear()
+    analysis.source_files_scanned = 0
+
+
+def _redact(value: str) -> str:
+    compact = value.strip("\"'")
+    if len(compact) <= 8:
+        return "<redacted>"
+    return f"{compact[:4]}…{compact[-4:]}"
 
 
 # ── Endpoint patterns ──
@@ -219,23 +745,10 @@ _ENDPOINT_PATTERNS = [
     re.compile(r'["\'](/api/[^\s"\']+)["\']'),
     re.compile(r'["\'](/v[0-9]+/[^\s"\']+)["\']'),
 ]
-
-
-async def _scan_endpoints(source_dir: Path, analysis: APKAnalysis) -> None:
-    """Extract API endpoints and URLs from decompiled source."""
-    seen = set()
-    for jf in source_dir.rglob("*.java"):
-        try:
-            content = jf.read_text(errors="replace")
-        except Exception:
-            continue
-        for pattern in _ENDPOINT_PATTERNS:
-            for match in pattern.finditer(content):
-                url = match.group().rstrip('")},;')
-                if url not in seen and not _is_boilerplate_url(url):
-                    seen.add(url)
-                    analysis.endpoints.append(url)
-    log.info("endpoint scan: %d unique endpoints", len(analysis.endpoints))
+_COMBINED_ENDPOINT_PATTERN = re.compile("|".join(
+    f"(?P<E{index}>{pattern.pattern})"
+    for index, pattern in enumerate(_ENDPOINT_PATTERNS)
+), re.IGNORECASE)
 
 
 def _is_boilerplate_url(url: str) -> bool:
@@ -248,21 +761,6 @@ def _is_boilerplate_url(url: str) -> bool:
     return any(s in url.lower() for s in skip)
 
 
-async def _scan_webview_bridges(source_dir: Path, analysis: APKAnalysis) -> None:
-    """Find @JavascriptInterface annotated methods (WebView bridge attack surface)."""
-    bridge_pattern = re.compile(r'@JavascriptInterface\s+.*?(?:public\s+)?(\w+\s+\w+)\s*\(', re.DOTALL)
-    for jf in source_dir.rglob("*.java"):
-        try:
-            content = jf.read_text(errors="replace")
-        except Exception:
-            continue
-        if "@JavascriptInterface" in content:
-            for match in bridge_pattern.finditer(content):
-                analysis.webview_bridges.append(
-                    f"{jf.relative_to(source_dir)}:{match.group(1)}"
-                )
-
-
 def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
     """Parse AndroidManifest.xml for security-relevant info."""
     import xml.etree.ElementTree as ET
@@ -272,25 +770,28 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
         return
 
     root = tree.getroot()
-    ns = {"android": "http://schemas.android.com/apk/res/android"}
+    android_ns = "http://schemas.android.com/apk/res/android"
 
-    analysis.package_name = root.get("package")
+    def attr(element, name: str, default=None):
+        return element.get(f"{{{android_ns}}}{name}", default)
+
+    analysis.package_name = root.get("package") or analysis.package_name
 
     # SDK versions
     uses_sdk = root.find("uses-sdk")
     if uses_sdk is not None:
-        min_sdk = uses_sdk.get(f"{{{ns['android']}}}minSdkVersion")
-        target_sdk = uses_sdk.get(f"{{{ns['android']}}}targetSdkVersion")
-        analysis.min_sdk = int(min_sdk) if min_sdk else None
-        analysis.target_sdk = int(target_sdk) if target_sdk else None
+        min_sdk = attr(uses_sdk, "minSdkVersion")
+        target_sdk = attr(uses_sdk, "targetSdkVersion")
+        analysis.min_sdk = _parse_int(min_sdk)
+        analysis.target_sdk = _parse_int(target_sdk)
 
     # Version
-    analysis.version = root.get(f"{{{ns['android']}}}versionName")
+    analysis.version = attr(root, "versionName") or analysis.version
 
     # Permissions
     for perm in root.findall("uses-permission"):
-        name = perm.get(f"{{{ns['android']}}}name")
-        if name:
+        name = attr(perm, "name")
+        if name and name not in analysis.permissions:
             analysis.permissions.append(name)
 
     # Components
@@ -298,28 +799,86 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
     if app is None:
         return
 
-    for tag, store in [("activity", analysis.activities), ("service", analysis.services),
+    decoded_flags = {
+        "debuggable": attr(app, "debuggable", "false") == "true",
+        "allow_backup": attr(app, "allowBackup"),
+        "full_backup_content": attr(app, "fullBackupContent"),
+        "data_extraction_rules": attr(app, "dataExtractionRules"),
+        "uses_cleartext_traffic": attr(app, "usesCleartextTraffic"),
+        "network_security_config": attr(app, "networkSecurityConfig"),
+        "request_legacy_external_storage": attr(app, "requestLegacyExternalStorage"),
+        "extract_native_libs": attr(app, "extractNativeLibs"),
+        "application_permission": attr(app, "permission"),
+    }
+    if not analysis.application_flags:
+        analysis.application_flags = decoded_flags
+    else:
+        for key, value in decoded_flags.items():
+            if (
+                key not in analysis.application_flags
+                or analysis.application_flags[key] is None
+            ) and value is not None:
+                analysis.application_flags[key] = value
+
+    for tag, store in [("activity", analysis.activities), ("activity-alias", analysis.activities),
+                       ("service", analysis.services),
                        ("receiver", analysis.receivers), ("provider", analysis.providers)]:
         for comp in app.findall(tag):
-            name = comp.get(f"{{{ns['android']}}}name", "")
-            store.append(name)
+            name = attr(comp, "name", "")
+            if name not in store:
+                store.append(name)
 
-            exported = comp.get(f"{{{ns['android']}}}exported")
+            exported = attr(comp, "exported")
             has_filter = comp.find("intent-filter") is not None
             if exported == "true" or (exported is None and has_filter):
-                component = {"type": tag, "name": name}
+                component = {
+                    "type": tag,
+                    "name": name,
+                    "exported": exported if exported is not None else "implicit",
+                    "permission": attr(comp, "permission") or attr(app, "permission"),
+                    "process": attr(comp, "process"),
+                    "enabled": attr(comp, "enabled", "true"),
+                    "manifest_path": str(manifest_path),
+                }
+                if tag == "activity-alias":
+                    component["target_activity"] = attr(comp, "targetActivity")
+                if tag == "provider":
+                    component.update({
+                        "authorities": attr(comp, "authorities"),
+                        "read_permission": attr(comp, "readPermission"),
+                        "write_permission": attr(comp, "writePermission"),
+                        "grant_uri_permissions": attr(comp, "grantUriPermissions"),
+                    })
                 if has_filter:
+                    actions: set[str] = set()
+                    categories: set[str] = set()
                     for intent_filter in comp.findall("intent-filter"):
+                        actions.update(
+                            filter(None, (attr(action, "name") for action in intent_filter.findall("action")))
+                        )
+                        categories.update(
+                            filter(None, (attr(category, "name") for category in intent_filter.findall("category")))
+                        )
                         for data in intent_filter.findall("data"):
-                            scheme = data.get(f"{{{ns['android']}}}scheme", "")
-                            host = data.get(f"{{{ns['android']}}}host", "")
-                            path = data.get(f"{{{ns['android']}}}path", "")
-                            path_prefix = data.get(f"{{{ns['android']}}}pathPrefix", "")
+                            scheme = attr(data, "scheme", "")
+                            host = attr(data, "host", "")
+                            port = attr(data, "port", "")
+                            path = (
+                                attr(data, "path", "")
+                                or attr(data, "pathPrefix", "")
+                                or attr(data, "pathPattern", "")
+                                or attr(data, "pathAdvancedPattern", "")
+                            )
                             if scheme:
-                                deep_link = f"{scheme}://{host}{path or path_prefix}"
-                                analysis.deep_links.append(deep_link)
+                                authority = host + (f":{port}" if port else "")
+                                deep_link = f"{scheme}://{authority}{path}"
+                                if deep_link not in analysis.deep_links:
+                                    analysis.deep_links.append(deep_link)
                                 component.setdefault("deep_links", []).append(deep_link)
-                analysis.exported_components.append(component)
+                    component["actions"] = sorted(actions)
+                    component["categories"] = sorted(categories)
+                if component not in analysis.exported_components:
+                    analysis.exported_components.append(component)
 
     # Native libs
     lib_dir = manifest_path.parent / "lib"
@@ -328,7 +887,142 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
             analysis.native_libs.append(str(so.relative_to(manifest_path.parent)))
 
 
+def _inventory_native_libs(apks: list[Path], analysis: APKAnalysis) -> None:
+    import zipfile
+
+    observed = set(analysis.native_libs)
+    for apk in apks:
+        try:
+            with zipfile.ZipFile(apk) as archive:
+                for name in archive.namelist():
+                    if name.startswith("lib/") and name.endswith(".so"):
+                        observed.add(f"{apk.name}:{name}")
+        except (OSError, zipfile.BadZipFile):
+            continue
+    analysis.native_libs = sorted(observed)
+
+
+def _write_review_guide(path: Path, analysis: APKAnalysis) -> None:
+    """Write a compact, source-linked queue for a human or agent reviewer."""
+    lines = [
+        f"# Static review queue for `{analysis.package_name or Path(analysis.apk_path).name}`",
+        "",
+        "These are review signals, not confirmed vulnerabilities. Validate reachability,",
+        "attacker control, security boundaries, and concrete impact before reporting.",
+        "",
+        "## Manifest surface",
+        "",
+    ]
+    if analysis.exported_components:
+        for component in analysis.exported_components:
+            permission = component.get("permission") or "no permission"
+            lines.append(
+                f"- `{component['type']}` `{component['name']}` ({permission})"
+            )
+    else:
+        lines.append("- No exported components were resolved.")
+
+    lines.extend(["", "## First-party code signals", ""])
+    first_party = [
+        item for item in analysis.review_signals
+        if item.get("origin") == "first-party"
+    ]
+    if first_party:
+        for signal in first_party[:100]:
+            lines.append(
+                f"- **{signal['priority']}** `{signal['signal']}` at "
+                f"`{signal['file']}:{signal['line']}`. "
+                f"{signal['guidance']}"
+            )
+    else:
+        lines.append("- No first-party pattern matches were found.")
+
+    dependencies = [
+        item for item in analysis.review_signals
+        if item.get("origin") != "first-party"
+    ]
+    lines.extend(["", "## Dependency signal summary", ""])
+    if dependencies:
+        counts = Counter(
+            (item["priority"], item["category"], item["signal"])
+            for item in dependencies
+        )
+        priority_order = {"high": 0, "medium": 1, "low": 2}
+        for (priority, category, signal), count in sorted(
+            counts.items(),
+            key=lambda item: (
+                priority_order.get(item[0][0], 9),
+                -item[1],
+                item[0][1],
+                item[0][2],
+            ),
+        ):
+            lines.append(f"- **{priority}** `{category}/{signal}`: {count} locations")
+        lines.extend([
+            "",
+            "Dependency matches require a first-party call path or externally reachable",
+            "entry point before they should enter the test queue. Every source location",
+            "remains available in `analysis.json`.",
+        ])
+    else:
+        lines.append("- No dependency pattern matches were found.")
+
+    lines.extend(["", "## Redacted secret candidates", ""])
+    if analysis.secrets:
+        for secret in analysis.secrets[:50]:
+            lines.append(
+                f"- `{secret['type']}` `{secret['preview']}` at "
+                f"`{secret['file']}:{secret['line']}` (SHA-256 `{secret['sha256']}`)"
+            )
+        if len(analysis.secrets) > 50:
+            lines.append(f"- {len(analysis.secrets) - 50} more locations are in `analysis.json`.")
+    else:
+        lines.append("- No candidate secret locations were found.")
+
+    lines.extend([
+        "",
+        "## Suggested dynamic sequence",
+        "",
+        "1. Exercise each unpermissioned exported component with type-correct, harmless inputs.",
+        "2. Trace network initialization before attempting endpoint or entitlement tests.",
+        "3. Spawn under Frida for early-loaded code; attach for stable interactive flows.",
+        "4. Record a baseline, one controlled change, and a postcondition for every experiment.",
+        "5. Reset application or emulator state before claiming reproducibility.",
+        "",
+    ])
+    path.write_text("\n".join(lines))
+
+
+def _hash_inputs(paths: list[Path]) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.name.encode())
+        digest.update(str(path.stat().st_size).encode())
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value, 0)
+    except ValueError:
+        return None
+
+
 def _cmd_exists(cmd: str) -> bool:
-    return subprocess.run(
-        ["which", cmd], capture_output=True
-    ).returncode == 0
+    return executable(cmd) is not None
+
+
+async def _run_with_progress(name: str, command: list[str], **kwargs):
+    """Run a long static stage while emitting proof-of-life log messages."""
+    started = time.monotonic()
+    task = asyncio.create_task(run(command, **kwargs))
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=30)
+        if task in done:
+            return await task
+        log.info("%s still running (%.0fs elapsed)", name, time.monotonic() - started)

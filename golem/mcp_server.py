@@ -1,10 +1,8 @@
-"""MCP server — exposes Golem tools to Claude/agents via Model Context Protocol.
+"""MCP server exposing acquisition, analysis, and dynamic Android workflows.
 
-Tools: golem_observe, golem_tap, golem_type, golem_press, golem_swipe,
-golem_screenshot, golem_screen_state, golem_shell, golem_install, golem_launch,
-golem_frida_load, golem_frida_messages, golem_sessions.
-
-Connects to the daemon's Unix socket or manages its own Pool inline.
+Every long-lived artifact is returned as an absolute path. Actionable failures
+use the same structured error envelope as the CLI and Python API so an agent
+can recover without guessing or patching Golem during an engagement.
 """
 
 from __future__ import annotations
@@ -13,7 +11,6 @@ import asyncio
 import base64
 import json
 import logging
-from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -21,7 +18,7 @@ log = logging.getLogger(__name__)
 def create_mcp_server():
     """Create an MCP server with Golem tools."""
     from mcp.server import Server
-    from mcp.types import Tool, TextContent, ImageContent
+    from mcp.types import ImageContent, TextContent, Tool
 
     server = Server("golem")
     _pool = None
@@ -41,6 +38,94 @@ def create_mcp_server():
     @server.list_tools()
     async def list_tools():
         return [
+            Tool(
+                name="golem_doctor",
+                description="Diagnose Golem prerequisites and return actionable fixes. Run this before acquisition or dynamic testing when the environment is uncertain.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "profile": {
+                            "type": "string",
+                            "enum": ["full", "acquire", "static", "install", "dynamic", "proxy"],
+                            "default": "full",
+                        },
+                    },
+                },
+            ),
+            Tool(
+                name="golem_play_pull",
+                description="Download the latest Google Play base APK and required splits through gplaydl, validate the set, hash every APK, and return install-ready absolute paths.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "package": {"type": "string", "description": "Android package ID"},
+                        "output": {"type": "string", "description": "Optional output directory"},
+                        "arch": {"type": "string", "default": "x86_64"},
+                        "locales": {"type": "array", "items": {"type": "string"}, "default": []},
+                        "version_code": {"type": "integer", "description": "Omit for latest"},
+                        "include_extras": {"type": "boolean", "default": True},
+                    },
+                    "required": ["package"],
+                },
+            ),
+            Tool(
+                name="golem_static_analyze",
+                description="Analyze a complete base/split APK set with apktool, JADX, APKiD, manifest mapping, endpoint/secret discovery, and source-linked security review signals. Pattern matches are explicitly not reported as vulnerabilities.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "apks": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "output": {"type": "string", "description": "Optional analysis directory"},
+                        "full": {"type": "boolean", "default": False, "description": "Embed every finding instead of returning a bounded summary and full report path"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                    },
+                    "required": ["apks"],
+                },
+            ),
+            Tool(
+                name="golem_target_prepare",
+                description="End-to-end target preparation: resolve the latest Play version, download a versioned split set, run static analysis, and return a prioritized dynamic test queue with artifact paths.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "package": {"type": "string"},
+                        "workspace": {"type": "string"},
+                        "arch": {"type": "string", "default": "x86_64"},
+                        "locales": {"type": "array", "items": {"type": "string"}, "default": []},
+                        "version_code": {"type": "integer", "description": "Omit for latest"},
+                        "run_static": {"type": "boolean", "default": True},
+                        "include_extras": {"type": "boolean", "default": True},
+                        "session": {"type": "string", "description": "Optional session to create/reuse, install into, and launch"},
+                        "device_spec": {"type": "string", "default": "avd"},
+                        "headless": {"type": "boolean", "default": True},
+                        "full": {"type": "boolean", "default": False, "description": "Embed the complete target manifest instead of a bounded handoff"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                    },
+                    "required": ["package"],
+                },
+            ),
+            Tool(
+                name="golem_experiment",
+                description="Persist a reproducible security experiment. Start with a falsifiable hypothesis, record preconditions/actions/observations with evidence IDs, then finish as proven, rejected, inconclusive, or blocked.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "action": {"type": "string", "enum": ["list", "start", "record", "finish"]},
+                        "id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "hypothesis": {"type": "string"},
+                        "scope": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["precondition", "action", "observation", "reset", "note"]},
+                        "text": {"type": "string"},
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                        "outcome": {"type": "string", "enum": ["proven", "rejected", "inconclusive", "blocked"]},
+                        "conclusion": {"type": "string"},
+                        "status": {"type": "string"},
+                    },
+                    "required": ["session", "action"],
+                },
+            ),
             Tool(
                 name="golem_sessions",
                 description="List active Golem Android sessions",
@@ -155,7 +240,7 @@ def create_mcp_server():
             ),
             Tool(
                 name="golem_install",
-                description="Install an APK on the device.",
+                description="Install one base APK or a complete split set after validating package roles and device ABI compatibility.",
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -178,14 +263,56 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_app_info",
+                description="Return installed APK paths, version details, and current process IDs for a package.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"session": {"type": "string"}, "package": {"type": "string"}},
+                    "required": ["session", "package"],
+                },
+            ),
+            Tool(
+                name="golem_app_clear",
+                description="Clear one app's private data to restore a clean application-level baseline. This is destructive to that app's local state.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"session": {"type": "string"}, "package": {"type": "string"}},
+                    "required": ["session", "package"],
+                },
+            ),
+            Tool(
+                name="golem_deeplink",
+                description="Open a URI through Android's VIEW intent and return Activity Manager plus resulting-screen diagnostics.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"session": {"type": "string"}, "uri": {"type": "string"}},
+                    "required": ["session", "uri"],
+                },
+            ),
+            Tool(
+                name="golem_logcat",
+                description="Clear or dump a bounded logcat window, optionally restricted to the target app's process.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "package": {"type": "string"},
+                        "lines": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
+                        "clear": {"type": "boolean", "default": False},
+                    },
+                    "required": ["session"],
+                },
+            ),
+            Tool(
                 name="golem_frida_load",
-                description="Load Frida instrumentation scripts. Available: ssl_bypass, root_bypass, emulator_bypass, crypto_monitor, webview_dump, intent_intercept, sharedprefs_monitor.",
+                description="Atomically spawn or attach and load Frida scripts. Available: network_monitor, ssl_bypass, root_bypass, emulator_bypass, crypto_monitor, webview_dump, intent_intercept, sharedprefs_monitor.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "session": {"type": "string"},
                         "package": {"type": "string", "description": "App package to attach to"},
                         "scripts": {"type": "array", "items": {"type": "string"}, "description": "Script names to load"},
+                        "spawn": {"type": "boolean", "default": True, "description": "Spawn paused and load hooks before app code runs"},
                     },
                     "required": ["session", "package", "scripts"],
                 },
@@ -198,8 +325,32 @@ def create_mcp_server():
                     "properties": {
                         "session": {"type": "string"},
                         "script": {"type": "string", "description": "Filter by script name"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50},
+                        "clear": {"type": "boolean", "default": False, "description": "Clear returned messages after reading"},
                     },
                     "required": ["session"],
+                },
+            ),
+            Tool(
+                name="golem_frida_processes",
+                description="List processes visible to Frida. Use this to identify app-specific service processes before attaching.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"session": {"type": "string"}},
+                    "required": ["session"],
+                },
+            ),
+            Tool(
+                name="golem_checkpoint",
+                description="Save or restore a named whole-emulator checkpoint as a reproducible experiment boundary. Supported by AVD sessions only.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "action": {"type": "string", "enum": ["save", "load"]},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["session", "action", "name"],
                 },
             ),
             Tool(
@@ -358,6 +509,103 @@ def create_mcp_server():
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
         try:
+            if name == "golem_doctor":
+                from golem.doctor import diagnose
+                report = await diagnose(profile=arguments.get("profile", "full"))
+                return [TextContent(type="text", text=json.dumps(report.to_dict(), indent=2))]
+
+            if name == "golem_play_pull":
+                from golem.acquire import pull_from_play
+                result = await pull_from_play(
+                    arguments["package"],
+                    output_dir=arguments.get("output"),
+                    arch=arguments.get("arch", "x86_64"),
+                    locales=arguments.get("locales", []),
+                    version_code=arguments.get("version_code"),
+                    include_extras=arguments.get("include_extras", True),
+                )
+                return [TextContent(type="text", text=json.dumps(result.to_dict(), indent=2))]
+
+            if name == "golem_static_analyze":
+                from golem.static import analyze_apks
+                result = await analyze_apks(arguments["apks"], output_dir=arguments.get("output"))
+                payload = (
+                    result.to_dict()
+                    if arguments.get("full", False)
+                    else result.agent_summary(limit=arguments.get("limit", 25))
+                )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_target_prepare":
+                from golem.target import prepare_target
+                result = await prepare_target(
+                    arguments["package"],
+                    workspace=arguments.get("workspace"),
+                    arch=arguments.get("arch", "x86_64"),
+                    locales=arguments.get("locales", []),
+                    version_code=arguments.get("version_code"),
+                    run_static=arguments.get("run_static", True),
+                    include_extras=arguments.get("include_extras", True),
+                )
+                payload = (
+                    result.to_dict()
+                    if arguments.get("full", False)
+                    else result.agent_summary(limit=arguments.get("limit", 25))
+                )
+                session_name = arguments.get("session")
+                if session_name:
+                    pool = await _get_pool()
+                    known = {item["name"] for item in pool.list()}
+                    if session_name in known:
+                        session = await pool.get(session_name, launch=True)
+                    else:
+                        session = await pool.create(
+                            session_name,
+                            device_spec=arguments.get("device_spec", "avd"),
+                            headless=arguments.get("headless", True),
+                        )
+                    install = await session.app_install(result.acquisition.install_set)
+                    state = await session.app_start(result.package_name)
+                    payload["dynamic"] = {
+                        "session": session_name,
+                        "install": install,
+                        "screen_state": state,
+                    }
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_experiment":
+                from golem.experiments import ExperimentStore
+                store = ExperimentStore(arguments["session"])
+                action = arguments["action"]
+                if action == "list":
+                    payload = [item.to_dict() for item in store.list(status=arguments.get("status"))]
+                elif action == "start":
+                    payload = store.start(
+                        arguments.get("title", ""),
+                        arguments.get("hypothesis", ""),
+                        scope=arguments.get("scope", ""),
+                    ).to_dict()
+                elif action == "record":
+                    payload = store.record(
+                        arguments.get("id", ""),
+                        arguments.get("kind", ""),
+                        arguments.get("text", ""),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                    ).to_dict()
+                elif action == "finish":
+                    payload = store.finish(
+                        arguments.get("id", ""),
+                        arguments.get("outcome", ""),
+                        arguments.get("conclusion", ""),
+                    ).to_dict()
+                else:
+                    from golem.errors import GolemError
+                    raise GolemError(
+                        "experiment_action_invalid",
+                        f"unknown experiment action: {action}",
+                    )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
             if name == "golem_sessions":
                 pool = await _get_pool()
                 sessions = pool.list()
@@ -447,24 +695,58 @@ def create_mcp_server():
                 return [TextContent(type="text", text=out)]
 
             elif name == "golem_install":
-                await session.app_install(arguments["apk"])
-                return [TextContent(type="text", text="installed")]
+                result = await session.app_install(arguments["apk"])
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif name == "golem_launch":
                 state = await session.app_start(arguments["package"])
                 return [TextContent(type="text", text=json.dumps(state))]
 
+            elif name == "golem_app_info":
+                result = await session.app_runtime_info(arguments["package"])
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+            elif name == "golem_app_clear":
+                await session.app_clear(arguments["package"])
+                return [TextContent(type="text", text=json.dumps({"ok": True, "package": arguments["package"], "cleared": True}))]
+
+            elif name == "golem_deeplink":
+                result = await session.open_uri(arguments["uri"])
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+            elif name == "golem_logcat":
+                result = await session.logcat(
+                    package=arguments.get("package"),
+                    lines=arguments.get("lines", 500),
+                    clear=arguments.get("clear", False),
+                )
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
             elif name == "golem_frida_load":
                 package = arguments["package"]
                 scripts = arguments["scripts"]
-                if not session._frida or not session._frida.is_attached:
-                    await session.frida_attach(package)
-                await session.frida_load(*scripts)
-                return [TextContent(type="text", text=f"attached to {package}, loaded: {', '.join(scripts)}")]
+                result = await session.frida_instrument(
+                    package,
+                    *scripts,
+                    spawn=arguments.get("spawn", True),
+                )
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif name == "golem_frida_messages":
-                msgs = await session.frida_messages(arguments.get("script"))
-                return [TextContent(type="text", text=json.dumps(msgs[-50:], indent=2, default=str))]
+                msgs = await session.frida_messages(
+                    arguments.get("script"), clear=arguments.get("clear", False)
+                )
+                limit = max(1, min(arguments.get("limit", 50), 1000))
+                payload = msgs[-limit:]
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            elif name == "golem_frida_processes":
+                processes = await session.frida_processes()
+                return [TextContent(type="text", text=json.dumps(processes, indent=2))]
+
+            elif name == "golem_checkpoint":
+                result = await session.checkpoint(arguments["action"], arguments["name"])
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif name == "golem_health":
                 status = await session.health_check()
@@ -523,10 +805,29 @@ def create_mcp_server():
                 return [TextContent(type="text", text="frida detached")]
 
             else:
-                return [TextContent(type="text", text=f"unknown tool: {name}")]
+                from golem.errors import GolemError
+                raise GolemError(
+                    "unknown_tool",
+                    f"unknown Golem MCP tool: {name}",
+                    recoverable=False,
+                )
 
-        except Exception as e:
-            return [TextContent(type="text", text=f"error: {e}")]
+        except Exception as e:  # noqa: BLE001 - MCP boundary serializes all tool failures
+            from golem.errors import GolemError
+            if isinstance(e, GolemError):
+                payload = e.to_dict()
+            else:
+                payload = {
+                    "ok": False,
+                    "error": {
+                        "code": "unexpected_error",
+                        "message": str(e),
+                        "recoverable": False,
+                        "hints": ["Run golem_doctor and retry with the smallest reproducible operation."],
+                        "context": {"exception": type(e).__name__},
+                    },
+                }
+            return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
     return server
 
@@ -545,8 +846,8 @@ def main():
                 "Server API. Pin 'mcp>=1.0,<2'.",
                 _mcp_ver,
             )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - version metadata must not block startup
+        log.debug("could not inspect MCP package version: %s", exc)
 
     try:
         server = create_mcp_server()

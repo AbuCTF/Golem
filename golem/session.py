@@ -9,18 +9,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from urllib.parse import urlparse
 
 from golem import config
 from golem.context import ContextTracker, HealthMonitor, ScreenDiff
-from golem.device import Device, DeviceInfo
+from golem.device import Device
+from golem.errors import CommandError, GolemError
 from golem.evidence import EvidenceStore
+from golem.experiments import ExperimentStore
 from golem.observe import Element, format_elements, parse_hierarchy
+from golem.runner import run
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +62,7 @@ class Session:
         self._evidence: EvidenceStore | None = None
         self._health: HealthMonitor | None = None
         self._frida = None
+        self._experiments: ExperimentStore | None = None
         self.tolerance_ms = self.DEFAULT_TOLERANCE_MS
 
     @property
@@ -83,6 +86,12 @@ class Session:
                 raise RuntimeError("no serial — session not launched")
             self._health = HealthMonitor(self._serial)
         return self._health
+
+    @property
+    def experiments(self) -> ExperimentStore:
+        if self._experiments is None:
+            self._experiments = ExperimentStore(self.name)
+        return self._experiments
 
     async def health_check(self) -> dict:
         """Run a device health check and return the status as a dict."""
@@ -109,7 +118,7 @@ class Session:
 
         for attempt in range(3):
             try:
-                self._d.info
+                _ = self._d.info
                 break
             except Exception:
                 if attempt == 2:
@@ -126,7 +135,7 @@ class Session:
         log.info("session '%s' launched on %s", self.name, self._serial)
 
     async def _apply_device_fixes(self) -> None:
-        """Apply performance and connectivity fixes on every connect."""
+        """Disable animations without changing app dependencies or platform services."""
         commands = [
             # kill animations for speed
             "settings put global window_animation_scale 0",
@@ -136,20 +145,6 @@ class Session:
             "settings put global captive_portal_https_url https://www.google.com/generate_204",
             "settings put global captive_portal_http_url http://connectivitycheck.gstatic.com/generate_204",
         ]
-        # disable bloat that causes ANR and eats RAM
-        bloat = [
-            "com.google.android.gms", "com.google.android.gsf",
-            "com.google.android.setupwizard", "com.google.android.apps.wellbeing",
-            "com.google.android.feedback", "com.google.android.onetimeinitializer",
-            "com.google.android.partnersetup", "com.android.vending",
-            "com.google.android.apps.docs", "com.google.android.apps.maps",
-            "com.google.android.apps.photos", "com.google.android.apps.youtube.music",
-            "com.google.android.youtube", "com.google.android.calendar",
-            "com.google.android.printservice.recommendation",
-        ]
-        for pkg in bloat:
-            commands.append(f"pm disable-user --user 0 {pkg}")
-
         for cmd in commands:
             proc = await asyncio.create_subprocess_exec(
                 "adb", "-s", self._serial, "shell", cmd,
@@ -163,8 +158,8 @@ class Session:
         if self._frida:
             try:
                 await self._frida.detach()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - teardown must remain best-effort
+                log.debug("Frida detach failed while closing %s: %s", self.name, exc)
         self._state = State.HIBERNATED
         self._d = None
         self._save_meta()
@@ -175,8 +170,8 @@ class Session:
         if self._frida:
             try:
                 await self._frida.detach()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - teardown must not strand the device
+                log.debug("Frida detach failed while destroying %s: %s", self.name, exc)
         await self.device.shutdown()
         self._state = State.HIBERNATED
         self._d = None
@@ -214,21 +209,72 @@ class Session:
 
     # ── App lifecycle ──
 
-    async def app_install(self, apk_path: str | list[str]) -> None:
-        """Install APK(s). Handles split APKs automatically."""
+    async def app_install(self, apk_path: str | list[str]) -> dict:
+        """Install an APK set with ABI checks and actionable diagnostics."""
         self._require_active()
-        if isinstance(apk_path, list):
-            cmd = ["adb", "-s", self._serial, "install-multiple", "-r"] + apk_path
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        from golem.acquire import inspect_apk
+        from golem.runner import run
+
+        paths = [apk_path] if isinstance(apk_path, str) else list(apk_path)
+        if not paths:
+            raise GolemError("apk_set_empty", "at least one APK is required for installation")
+        resolved = [str(Path(path).expanduser().resolve()) for path in paths]
+        missing = [path for path in resolved if not Path(path).is_file()]
+        if missing:
+            raise GolemError("apk_missing", "one or more APK files do not exist", context={"missing": missing})
+
+        artifacts = [inspect_apk(path) for path in resolved]
+        bases = [item for item in artifacts if item.role == "base"]
+        if len(paths) > 1 and len(bases) != 1:
+            raise GolemError(
+                "base_apk_ambiguous",
+                f"split installation requires exactly one base APK; found {len(bases)}",
+                context={"apks": [item.to_dict() for item in artifacts]},
             )
-            out, err = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(f"install failed: {err.decode()}")
-            log.info("installed split APK (%d parts) on '%s'", len(apk_path), self.name)
-        else:
-            self._d.app_install(apk_path)
-            log.info("installed %s on '%s'", apk_path, self.name)
+
+        abi_output = await self.shell("getprop ro.product.cpu.abilist")
+        device_abis = [abi.strip() for abi in abi_output.strip().split(",") if abi.strip()]
+        packaged_abis = sorted({abi for item in artifacts for abi in item.native_abis})
+        if packaged_abis and not set(packaged_abis).intersection(device_abis):
+            raise GolemError(
+                "abi_mismatch",
+                "the downloaded APK set has no native ABI supported by this device",
+                hints=[
+                    f"Download a matching Play split; this device supports: {', '.join(device_abis)}.",
+                    "For Golem's default emulator, use 'golem pull --arch x86_64'.",
+                ],
+                context={"device_abis": device_abis, "apk_abis": packaged_abis},
+            )
+
+        command = (
+            ["adb", "-s", self._serial, "install-multiple", "-r", *resolved]
+            if len(resolved) > 1
+            else ["adb", "-s", self._serial, "install", "-r", resolved[0]]
+        )
+        result = await run(command, check=False, timeout=300)
+        combined = result.stdout + "\n" + result.stderr
+        if result.returncode != 0 or "Failure [" in combined:
+            raise _install_error(combined, command, result.returncode)
+
+        package = bases[0].package_name if bases else artifacts[0].package_name
+        installed_paths: list[str] = []
+        if package:
+            installed = await self.shell(f"pm path {package}")
+            installed_paths = [
+                line.removeprefix("package:").strip()
+                for line in installed.splitlines()
+                if line.startswith("package:")
+            ]
+        output = {
+            "ok": True,
+            "package_name": package,
+            "apk_count": len(resolved),
+            "device_abis": device_abis,
+            "apk_abis": packaged_abis,
+            "installed_paths": installed_paths,
+        }
+        log.info("installed %d APK(s) on '%s'", len(resolved), self.name)
+        return output
 
     async def app_start(self, package: str, activity: str | None = None) -> dict:
         """Launch an app. Returns screen_state after launch."""
@@ -247,6 +293,41 @@ class Session:
     async def app_clear(self, package: str) -> None:
         self._require_active()
         self._d.app_clear(package)
+
+    async def app_runtime_info(self, package: str) -> dict:
+        """Return bounded runtime facts needed before dynamic experiments."""
+        self._require_active()
+        paths = await self.shell(f"pm path {package}", check=False)
+        pid_text = await self.shell(f"pidof {package}", check=False)
+        flags = await self.shell(f"dumpsys package {package} | grep -E 'versionName=|versionCode=|userId=|pkgFlags='", check=False)
+        return {
+            "package": package,
+            "installed": any(line.startswith("package:") for line in paths.splitlines()),
+            "paths": [line.removeprefix("package:") for line in paths.splitlines() if line.startswith("package:")],
+            "pids": [int(pid) for pid in pid_text.split() if pid.isdigit()],
+            "details": [line.strip() for line in flags.splitlines() if line.strip()][:50],
+        }
+
+    async def open_uri(self, uri: str) -> dict:
+        """Open a URI through Android's VIEW intent and return launch diagnostics."""
+        self._require_active()
+        parsed = urlparse(uri)
+        if not parsed.scheme or any(char in uri for char in ("\n", "\r", "\x00")):
+            raise GolemError("invalid_uri", "a valid URI with a scheme is required")
+        from golem.runner import run
+        result = await run(
+            ["adb", "-s", self._serial, "shell", "am", "start", "-W", "-a",
+             "android.intent.action.VIEW", "-d", uri],
+            check=False,
+            timeout=30,
+        )
+        return {
+            "ok": result.returncode == 0 and "Error:" not in result.stdout,
+            "uri": uri,
+            "stdout": result.stdout[-4000:],
+            "stderr": result.stderr[-4000:],
+            "screen_state": await self.screen_state(),
+        }
 
     async def app_list(self) -> list[str]:
         self._require_active()
@@ -430,15 +511,64 @@ class Session:
 
     # ── Shell ──
 
-    async def shell(self, cmd: str) -> str:
+    async def shell(self, cmd: str, *, check: bool = True, timeout: float = 60) -> str:
         """Run a shell command on the device."""
         self._require_active()
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", cmd,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        from golem.runner import run
+        result = await run(
+            ["adb", "-s", self._serial, "shell", cmd],
+            check=check,
+            timeout=timeout,
+            error_code="adb_shell_failed",
+            hints=["Run 'golem health' and verify the device is online."],
         )
-        out, err = await proc.communicate()
-        return out.decode()
+        return result.stdout
+
+    async def logcat(self, *, package: str | None = None, lines: int = 500, clear: bool = False) -> dict:
+        """Clear or dump a bounded logcat window, optionally limited to an app PID."""
+        self._require_active()
+        from golem.runner import run
+        if clear:
+            await run(["adb", "-s", self._serial, "logcat", "-c"], timeout=15)
+            return {"ok": True, "cleared": True}
+        lines = max(1, min(lines, 5000))
+        command = ["adb", "-s", self._serial, "logcat", "-d", "-t", str(lines)]
+        pids: list[int] = []
+        if package:
+            pid_text = await self.shell(f"pidof {package}", check=False)
+            pids = [int(pid) for pid in pid_text.split() if pid.isdigit()]
+            if len(pids) == 1:
+                command.extend(["--pid", str(pids[0])])
+        result = await run(command, timeout=30)
+        log_lines = result.stdout.splitlines()
+        if package and len(pids) != 1:
+            log_lines = [line for line in log_lines if package in line]
+        return {
+            "ok": True,
+            "package": package,
+            "pids": pids,
+            "line_count": len(log_lines),
+            "lines": log_lines[-lines:],
+        }
+
+    async def checkpoint(self, action: str, name: str) -> dict:
+        """Save or restore an AVD snapshot as a reproducible experiment boundary."""
+        self._require_active()
+        if action not in {"save", "load"}:
+            raise GolemError("invalid_checkpoint_action", "checkpoint action must be save or load")
+        method = getattr(self.device, f"snapshot_{action}", None)
+        if method is None:
+            raise GolemError(
+                "checkpoint_unsupported",
+                "this device backend does not support whole-device checkpoints",
+                hints=["Use an AVD session, or reset only app data with app_clear()."],
+            )
+        if action == "load" and self._frida:
+            await self._frida.detach()
+        await method(name)
+        if action == "load":
+            await self._u2_reconnect()
+        return {"ok": True, "action": action, "name": name, "serial": self._serial}
 
     async def push(self, local: str, remote: str) -> None:
         self._require_active()
@@ -559,6 +689,43 @@ class Session:
         await self._frida.ensure_server()
         return await self._frida.spawn(package)
 
+    async def frida_instrument(
+        self,
+        package: str,
+        *script_names: str,
+        spawn: bool = True,
+    ) -> dict:
+        """Atomically spawn/attach, load scripts, and resume when appropriate."""
+        self._require_active()
+        from golem.frida_bridge import FridaBridge
+        if not script_names:
+            raise GolemError("frida_scripts_empty", "at least one Frida script is required")
+        if self._frida is None:
+            self._frida = FridaBridge(self._serial)
+        await self._frida.ensure_server()
+
+        pid = None
+        if spawn:
+            await self.app_stop(package)
+            pid = await self._frida.spawn(package)
+            try:
+                await self._frida.load_scripts(*script_names)
+            except BaseException:
+                self._frida.resume(pid)
+                await self._frida.detach()
+                raise
+            self._frida.resume(pid)
+        else:
+            await self._frida.attach(package)
+            await self._frida.load_scripts(*script_names)
+        return {
+            "ok": True,
+            "package": package,
+            "pid": pid,
+            "mode": "spawn" if spawn else "attach",
+            "scripts": list(script_names),
+        }
+
     def frida_resume(self, pid: int) -> None:
         """Resume a Frida-spawned process."""
         if hasattr(self, "_frida") and self._frida:
@@ -576,11 +743,25 @@ class Session:
             raise RuntimeError("frida not attached — call frida_attach() first")
         return await self._frida.run_snippet(js)
 
-    async def frida_messages(self, script: str | None = None) -> list[dict]:
-        """Get Frida messages, optionally filtered by script name."""
+    async def frida_messages(
+        self, script: str | None = None, *, clear: bool = False
+    ) -> list[dict]:
+        """Get Frida messages, optionally filtered and cleared after reading."""
         if not hasattr(self, "_frida") or not self._frida:
             return []
-        return self._frida.get_messages(script)
+        messages = list(self._frida.get_messages(script))
+        if clear:
+            self._frida.clear_messages(script)
+        return messages
+
+    async def frida_processes(self) -> list[dict]:
+        """List processes visible to Frida on this device."""
+        self._require_active()
+        from golem.frida_bridge import FridaBridge
+        if self._frida is None:
+            self._frida = FridaBridge(self._serial)
+        await self._frida.ensure_server()
+        return await self._frida.list_processes()
 
     async def frida_detach(self) -> None:
         """Detach Frida from the current process."""
@@ -620,13 +801,13 @@ class Session:
 
     async def _keyboard_visible(self) -> bool:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "adb", "-s", self._serial, "shell", "dumpsys", "input_method",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            result = await run(
+                ["adb", "-s", self._serial, "shell", "dumpsys", "input_method"],
+                check=False,
+                timeout=5,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
-            return "mInputShown=true" in out.decode()
-        except Exception:
+            return "mInputShown=true" in result.stdout
+        except GolemError:
             return False
 
     def _save_meta(self) -> None:
@@ -656,3 +837,25 @@ class Session:
 
 def _orientation_name(rotation: int) -> str:
     return {0: "natural", 1: "left", 2: "upsidedown", 3: "right"}.get(rotation, "unknown")
+
+
+def _install_error(output: str, command: list[str], returncode: int) -> CommandError:
+    known = {
+        "INSTALL_FAILED_NO_MATCHING_ABIS": "Download APK splits matching the device ABI.",
+        "INSTALL_FAILED_MISSING_SPLIT": "Install the base and every required config/feature split together.",
+        "INSTALL_FAILED_VERSION_DOWNGRADE": "Use the same/newer version or explicitly remove the installed app after preserving its state.",
+        "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "The installed app has a different signing certificate; preserve evidence, then remove it explicitly if safe.",
+        "INSTALL_FAILED_INSUFFICIENT_STORAGE": "Free emulator storage or create a fresh session.",
+        "INSTALL_FAILED_USER_RESTRICTED": "Unlock the device and check package-install restrictions.",
+    }
+    hints = [hint for marker, hint in known.items() if marker in output]
+    if not hints:
+        hints = ["Run 'golem doctor --profile install' and inspect the captured installer output."]
+    return CommandError(
+        "apk_install_failed",
+        "Android rejected the APK installation",
+        command=command,
+        returncode=returncode,
+        stdout=output,
+        hints=hints,
+    )

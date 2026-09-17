@@ -7,20 +7,26 @@ directory, and routes Frida messages back to the session for storage/analysis.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
-import os
-import subprocess
+import lzma
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from golem import config
+from golem.errors import GolemError
+from golem.runner import run
 
 log = logging.getLogger(__name__)
 
 FRIDA_SERVER_PATH = "/data/local/tmp/frida-server"
 FRIDA_SERVER_NAME = "frida-server"
+_BRIDGE_BUILD_LOCK = asyncio.Lock()
 
 
 @dataclass
@@ -28,6 +34,7 @@ class ScriptHandle:
     name: str
     script: Any
     messages: list[dict] = field(default_factory=list)
+    errors: list[dict] = field(default_factory=list)
     active: bool = True
 
 
@@ -41,6 +48,7 @@ class FridaBridge:
         self._scripts: dict[str, ScriptHandle] = {}
         self._on_message = on_message or self._default_on_message
         self._message_log: list[dict] = []
+        self._detached_reason: str | None = None
 
     async def connect(self) -> None:
         """Connect to Frida on the device."""
@@ -53,114 +61,180 @@ class FridaBridge:
 
     async def ensure_server(self) -> None:
         """Ensure frida-server is running on the device. Auto-downloads if missing."""
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell",
-            "ps -A | grep frida-server",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        process = await run(
+            ["adb", "-s", self._serial, "shell", "pidof", FRIDA_SERVER_NAME],
+            check=False,
+            timeout=10,
         )
-        out, _ = await proc.communicate()
-        if b"frida-server" in out:
+        if process.stdout.strip():
             log.debug("frida-server already running")
             return
 
-        check = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell",
-            f"ls {FRIDA_SERVER_PATH}",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        check = await run(
+            ["adb", "-s", self._serial, "shell", "test", "-x", FRIDA_SERVER_PATH],
+            check=False,
+            timeout=10,
         )
-        out, _ = await check.communicate()
-        if FRIDA_SERVER_PATH.encode() not in out:
+        if check.returncode != 0:
             await self._auto_download_server()
 
-        # start as root
-        await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell",
-            f"su -c '{FRIDA_SERVER_PATH} -D &'",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+        uid = await run(
+            ["adb", "-s", self._serial, "shell", "id", "-u"],
+            check=False,
+            timeout=10,
         )
-        for _ in range(10):
-            await asyncio.sleep(0.5)
-            verify = await asyncio.create_subprocess_exec(
-                "adb", "-s", self._serial, "shell",
-                "ps -A | grep frida-server",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+        if uid.stdout.strip() != "0":
+            await run(
+                ["adb", "-s", self._serial, "root"],
+                check=False,
+                timeout=15,
             )
-            out, _ = await verify.communicate()
-            if b"frida-server" in out:
+            await run(
+                ["adb", "-s", self._serial, "wait-for-device"],
+                check=False,
+                timeout=30,
+            )
+            uid = await run(
+                ["adb", "-s", self._serial, "shell", "id", "-u"],
+                check=False,
+                timeout=10,
+            )
+        if uid.stdout.strip() == "0":
+            launch = f"{FRIDA_SERVER_PATH} -D >/dev/null 2>&1 &"
+        else:
+            aosp_root = await run(
+                ["adb", "-s", self._serial, "shell", "su", "0", "id", "-u"],
+                check=False,
+                timeout=10,
+            )
+            magisk_root = await run(
+                ["adb", "-s", self._serial, "shell", "su", "-c", "id -u"],
+                check=False,
+                timeout=10,
+            )
+            if aosp_root.stdout.strip() == "0":
+                launch = f"su 0 {FRIDA_SERVER_PATH} -D >/dev/null 2>&1 &"
+            elif magisk_root.stdout.strip() == "0":
+                launch = f"su -c '{FRIDA_SERVER_PATH} -D >/dev/null 2>&1 &'"
+            else:
+                raise GolemError(
+                    "frida_root_unavailable",
+                    "frida-server requires a rooted emulator/device, but neither adb shell nor su is root",
+                    hints=[
+                        "Use Golem's AVD backend with a google_apis image.",
+                        "For a non-root production device, embed an authorized Frida Gadget build instead.",
+                    ],
+                    context={"serial": self._serial},
+                )
+        await run(
+            ["adb", "-s", self._serial, "shell", launch],
+            check=False,
+            timeout=10,
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            verify = await run(
+                ["adb", "-s", self._serial, "shell", "pidof", FRIDA_SERVER_NAME],
+                check=False,
+                timeout=10,
+            )
+            if verify.stdout.strip():
                 log.info("frida-server started on %s", self._serial)
                 return
-        raise RuntimeError("frida-server failed to start within 5s")
+        raise GolemError(
+            "frida_server_start_failed",
+            "frida-server did not become ready within 10 seconds",
+            hints=["Check SELinux/root policy and inspect adb logcat for a crash."],
+            context={"serial": self._serial, "path": FRIDA_SERVER_PATH},
+        )
 
     async def _auto_download_server(self) -> None:
         """Download frida-server matching the installed frida Python version."""
         import frida
         version = frida.__version__
 
-        arch_proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "getprop", "ro.product.cpu.abi",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        arch_result = await run(
+            ["adb", "-s", self._serial, "shell", "getprop", "ro.product.cpu.abi"],
+            timeout=10,
         )
-        arch_out, _ = await arch_proc.communicate()
-        abi = arch_out.decode().strip()
+        abi = arch_result.stdout.strip()
         arch_map = {"x86_64": "x86_64", "x86": "x86", "arm64-v8a": "arm64", "armeabi-v7a": "arm"}
-        arch = arch_map.get(abi, abi)
+        arch = arch_map.get(abi)
+        if arch is None:
+            raise GolemError(
+                "frida_abi_unsupported",
+                f"cannot map Android ABI {abi!r} to a Frida server build",
+                context={"serial": self._serial, "abi": abi},
+            )
 
         filename = f"frida-server-{version}-android-{arch}"
         url = f"https://github.com/frida/frida/releases/download/{version}/{filename}.xz"
 
-        cache_dir = Path.home() / ".cache" / "golem" / "frida"
+        cache_dir = config.GOLEM_HOME / "cache" / "frida"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached = cache_dir / filename
 
         if not cached.exists():
             log.info("downloading frida-server %s for %s...", version, arch)
-            dl = await asyncio.create_subprocess_exec(
-                "curl", "-fSL", "-o", str(cached) + ".xz", url,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            _, dl_err = await dl.communicate()
-            if dl.returncode != 0:
-                raise RuntimeError(f"failed to download frida-server: {dl_err.decode().strip()}")
-            xz = await asyncio.create_subprocess_exec(
-                "xz", "-d", str(cached) + ".xz",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            await xz.communicate()
-            if not cached.exists():
-                raise RuntimeError("xz decompression failed")
+            compressed = cached.with_suffix(cached.suffix + ".xz")
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, _download_and_decompress, url, compressed, cached
+                )
+            except (OSError, urllib.error.URLError, lzma.LZMAError) as exc:
+                compressed.unlink(missing_ok=True)
+                cached.unlink(missing_ok=True)
+                raise GolemError(
+                    "frida_download_failed",
+                    f"could not download/decompress Frida server {version} for {arch}",
+                    hints=["Verify network access to github.com/frida/frida releases and retry."],
+                    context={"url": url, "exception": str(exc)},
+                ) from exc
 
         log.info("pushing frida-server to device...")
-        push = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "push", str(cached), FRIDA_SERVER_PATH,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        await run(
+            ["adb", "-s", self._serial, "push", str(cached), FRIDA_SERVER_PATH],
+            timeout=120,
+            error_code="frida_push_failed",
+            hints=["Check that the device is online and /data/local/tmp is writable."],
         )
-        _, push_err = await push.communicate()
-        if push.returncode != 0:
-            raise RuntimeError(f"adb push frida-server failed: {push_err.decode().strip()}")
-
-        chmod = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "chmod", "755", FRIDA_SERVER_PATH,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        await run(
+            ["adb", "-s", self._serial, "shell", "chmod", "755", FRIDA_SERVER_PATH],
+            timeout=30,
+            error_code="frida_chmod_failed",
         )
-        await chmod.communicate()
         log.info("frida-server %s (%s) installed on device", version, arch)
 
-    async def attach(self, target: str | int) -> None:
-        """Attach to a running process by name or PID."""
+    async def attach(self, target: str | int, *, timeout: float = 15) -> None:
+        """Attach to a process, waiting for late process creation when named."""
         if not self._device:
             await self.connect()
-        try:
-            if isinstance(target, int):
-                self._session = self._device.attach(target)
-            else:
-                self._session = self._device.attach(target)
-            log.info("frida attached to %s", target)
-        except Exception as e:
-            raise RuntimeError(f"failed to attach to {target}: {e}")
+        deadline = asyncio.get_running_loop().time() + timeout
+        last_error: Exception | None = None
+        while True:
+            try:
+                self._session = await asyncio.get_running_loop().run_in_executor(
+                    None, self._device.attach, target
+                )
+                self._session.on("detached", self._handle_detached)
+                self._detached_reason = None
+                log.info("frida attached to %s", target)
+                return
+            except Exception as exc:  # noqa: BLE001 - Frida exposes version-specific subclasses
+                last_error = exc
+            if isinstance(target, int) or asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        raise GolemError(
+            "frida_attach_failed",
+            f"could not attach Frida to {target} within {timeout:g}s",
+            hints=[
+                "Launch the package first, or use spawn mode for early instrumentation.",
+                "Check for a separate :service process with golem_frida_processes.",
+                "Run golem_doctor with the dynamic profile.",
+            ],
+            context={"target": target, "exception": str(last_error)},
+        )
 
     async def spawn(self, package: str, *, paused: bool = True) -> int:
         """Spawn an app and optionally pause it for early instrumentation."""
@@ -168,6 +242,8 @@ class FridaBridge:
             await self.connect()
         pid = self._device.spawn([package])
         self._session = self._device.attach(pid)
+        self._session.on("detached", self._handle_detached)
+        self._detached_reason = None
         log.info("spawned %s (pid=%d, paused=%s)", package, pid, paused)
         if not paused:
             self._device.resume(pid)
@@ -190,6 +266,8 @@ class FridaBridge:
                 raise FileNotFoundError(f"script not found: {script_path}")
             source = script_path.read_text()
 
+        source = await self._bridge_aware_source(name, source)
+
         script = self._session.create_script(source)
         handle = ScriptHandle(name=name, script=script)
         self._scripts[name] = handle
@@ -199,8 +277,86 @@ class FridaBridge:
 
         script.on("message", on_msg)
         await asyncio.get_running_loop().run_in_executor(None, script.load)
+        await asyncio.sleep(0.1)
+        if handle.errors:
+            details = handle.errors[-1]
+            await self.unload_script(name)
+            raise GolemError(
+                "frida_script_failed",
+                f"Frida rejected script {name!r}: {details.get('description', 'unknown script error')}",
+                hints=["Inspect the script stack and verify its hooks against this Android/app version."],
+                context={"script": name, "error": details},
+            )
         log.info("loaded frida script '%s'", name)
         return handle
+
+    async def _bridge_aware_source(self, name: str, source: str) -> str:
+        """Bundle the Java bridge for Frida 17+ API-loaded Java agents."""
+        import frida
+        try:
+            major = int(frida.__version__.split(".", 1)[0])
+        except ValueError:
+            major = 0
+        if major < 17 or not __import__("re").search(r"\bJava\s*\.", source):
+            return source
+
+        project = config.GOLEM_HOME / "cache" / "frida-agent"
+        bridge = project / "node_modules" / "frida-java-bridge" / "package.json"
+        project.mkdir(parents=True, exist_ok=True)
+        async with _BRIDGE_BUILD_LOCK:
+            if not bridge.is_file():
+                log.info("installing Frida 17 Java bridge into %s...", project)
+                await run(
+                    ["frida-pm", "install", "frida-java-bridge"],
+                    cwd=project,
+                    timeout=180,
+                    error_code="frida_bridge_install_failed",
+                    hints=["Verify access to registry.npmjs.org and retry."],
+                )
+
+            bridge_version = json.loads(bridge.read_text()).get("version", "unknown")
+            digest = hashlib.sha256(
+                f"{frida.__version__}:{bridge_version}:{source}".encode()
+            ).hexdigest()[:16]
+            entry = project / f"{name}-{digest}.js"
+            bundle_path = project / f"{name}-{digest}.bundle.js"
+            if bundle_path.is_file():
+                return bundle_path.read_text()
+
+            entry.write_text(
+                'import Java from "frida-java-bridge";\n'
+                "globalThis.Java = Java;\n"
+                + source
+            )
+
+            def compile_agent() -> str:
+                compiler = frida.Compiler()
+                diagnostics: list[str] = []
+                compiler.on("diagnostics", lambda item: diagnostics.append(str(item)))
+                try:
+                    return compiler.build(str(entry), project_root=str(project))
+                except Exception as exc:
+                    suffix = (
+                        f"; diagnostics: {'; '.join(diagnostics[-10:])}"
+                        if diagnostics else ""
+                    )
+                    raise GolemError(
+                        "frida_compile_failed",
+                        f"could not bundle the Java bridge for {name}: {exc}{suffix}",
+                        context={"script": name, "project": str(project)},
+                    ) from exc
+
+            bundle = await asyncio.get_running_loop().run_in_executor(None, compile_agent)
+            temporary = bundle_path.with_suffix(bundle_path.suffix + ".tmp")
+            temporary.write_text(bundle)
+            temporary.replace(bundle_path)
+            entry.unlink(missing_ok=True)
+            log.info(
+                "compiled Frida 17 Java agent '%s' with bridge %s",
+                name,
+                bridge_version,
+            )
+            return bundle
 
     async def load_scripts(self, *names: str) -> list[ScriptHandle]:
         """Load multiple scripts by name."""
@@ -216,8 +372,8 @@ class FridaBridge:
         if handle and handle.script:
             try:
                 handle.script.unload()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - unloading a detached script is harmless
+                log.debug("could not unload Frida script %s: %s", name, exc)
             handle.active = False
             log.info("unloaded frida script '%s'", name)
 
@@ -260,7 +416,9 @@ class FridaBridge:
         """List running processes on the device."""
         if not self._device:
             await self.connect()
-        procs = self._device.enumerate_processes()
+        procs = await asyncio.get_running_loop().run_in_executor(
+            None, self._device.enumerate_processes
+        )
         return [{"pid": p.pid, "name": p.name} for p in procs]
 
     async def detach(self) -> None:
@@ -270,8 +428,8 @@ class FridaBridge:
         if self._session:
             try:
                 self._session.detach()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - detach must be idempotent
+                log.debug("Frida session was already detached: %s", exc)
             self._session = None
             log.info("frida detached")
 
@@ -286,7 +444,26 @@ class FridaBridge:
                 handle.messages.append(entry)
             self._on_message(script_name, payload)
         elif msg_type == "error":
+            handle = self._scripts.get(script_name)
+            if handle:
+                handle.errors.append(message)
             log.error("frida error in '%s': %s", script_name, message.get("description", ""))
+
+    def _handle_detached(self, reason, crash=None) -> None:
+        self._detached_reason = str(reason)
+        self._session = None
+        for handle in self._scripts.values():
+            handle.active = False
+        entry = {
+            "script": "frida",
+            "payload": {
+                "type": "detached",
+                "reason": str(reason),
+                "crash": str(crash) if crash else None,
+            },
+        }
+        self._message_log.append(entry)
+        log.warning("frida session detached: %s", reason)
 
     def _default_on_message(self, script_name: str, payload: Any) -> None:
         msg_type = payload.get("type", "?") if isinstance(payload, dict) else "?"
@@ -300,6 +477,10 @@ class FridaBridge:
     def loaded_scripts(self) -> list[str]:
         return [n for n, h in self._scripts.items() if h.active]
 
+    @property
+    def detached_reason(self) -> str | None:
+        return self._detached_reason
+
     @staticmethod
     def available_scripts() -> list[str]:
         """List available scripts in the scripts/ directory."""
@@ -312,3 +493,21 @@ class FridaBridge:
 
 def _truncate(s: str, n: int) -> str:
     return s[:n] + "..." if len(s) > n else s
+
+
+def _download_and_decompress(url: str, compressed: Path, output: Path) -> None:
+    """Download an XZ asset atomically using only the Python standard library."""
+    request = urllib.request.Request(url, headers={"User-Agent": "golem-android/0.7"})
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response, compressed.open("wb") as handle:
+            while chunk := response.read(1024 * 1024):
+                handle.write(chunk)
+        with lzma.open(compressed, "rb") as source, temporary.open("wb") as destination:
+            while chunk := source.read(1024 * 1024):
+                destination.write(chunk)
+        temporary.chmod(0o755)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+        compressed.unlink(missing_ok=True)

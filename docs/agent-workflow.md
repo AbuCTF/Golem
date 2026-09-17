@@ -1,0 +1,131 @@
+# Agent workflow
+
+Golem is designed to keep an agent focused on the target rather than repairing
+its Android environment. Its machine-facing commands return JSON, absolute
+artifact paths, stable error codes, and recovery hints.
+
+## Prepare a target
+
+```bash
+golem doctor --profile acquire --json
+golem target com.example.app --workspace ./targets/com.example.app --json
+```
+
+The target workspace is versioned by Play version code:
+
+```text
+targets/com.example.app/
+├── apk/<version>/
+│   ├── acquisition.json
+│   ├── base APK
+│   └── config and feature splits
+├── static/<version>/
+│   ├── inputs.json
+│   ├── apktool/
+│   ├── apktool-splits/
+│   ├── jadx/
+│   ├── analysis.json
+│   └── review.md
+└── target.json
+```
+
+`acquisition.json` records package/version metadata, split identities, native
+ABIs, sizes, and SHA-256 digests. `analysis.json` contains the manifest plus
+JADX Java and apktool Smali surfaces. `review.md` is a short queue of source
+locations that need human or agent validation. Pattern matches are never
+vulnerability findings by themselves.
+
+## Select the correct ABI
+
+Golem's default AVD is x86_64, so Play acquisition defaults to x86_64. For an
+arm64 physical device, request arm64 explicitly. Installation stops before ADB
+when an APK set contains native libraries but has no ABI in common with the
+device.
+
+## Establish a reproducible experiment
+
+```bash
+id=$(golem experiment target-session start \
+  "exported downloader" \
+  "an untrusted app can write a marker inside the target UID" \
+  --scope "disposable local emulator")
+
+golem experiment target-session record "$id" precondition \
+  "the marker does not exist"
+golem experiment target-session record "$id" action \
+  "invoked the exported service with a loopback URL"
+golem experiment target-session record "$id" observation \
+  "the marker exists and is owned by the target UID" \
+  --evidence shell_0001
+golem experiment target-session finish "$id" proven \
+  "the private-path write was reproduced"
+```
+
+Use `rejected` when a candidate is safe or unreachable, `inconclusive` when the
+available evidence cannot distinguish outcomes, and `blocked` when an external
+condition prevents the experiment. This preserves negative results and stops
+future agents from repeating the same work.
+
+## Dynamic sequence
+
+1. Install the complete split set and verify it with `pm path`.
+2. Capture a clean screen/state baseline.
+3. Exercise unpermissioned exported components using harmless, type-correct inputs.
+4. Map each first-party request to its UI action and Java call stack.
+5. Spawn under Frida for early initialization hooks; attach for stable interactive flows.
+6. Test one variable at a time and record the before-state and after-state.
+7. Reset app or emulator state before testing reproducibility.
+8. Promote a candidate only when attacker control, reachability, boundary crossing, and impact are all demonstrated.
+
+The session bootstrap disables animation only. It deliberately keeps Google
+Play Services, the Play Store, attestation, billing, push, and vendor services
+enabled so the test environment does not silently change the app's behavior.
+
+Useful runtime boundaries:
+
+```bash
+golem checkpoint target-session save clean-install
+golem logcat target-session --package com.example.app --clear
+golem instrument target-session com.example.app network_monitor intent_intercept
+golem deeplink target-session 'example://open/item'
+golem frida-messages target-session --limit 100 --json
+golem logcat target-session --package com.example.app --lines 500 --json
+golem checkpoint target-session load clean-install
+```
+
+`network_monitor` observes connection destinations and policy decisions. It
+redacts URL queries and does not bypass TLS or alter application traffic.
+
+## MCP contract
+
+Start the stdio server with `golem mcp`. The high-level tools are:
+
+- `golem_doctor`
+- `golem_play_pull`
+- `golem_static_analyze`
+- `golem_target_prepare`
+- `golem_experiment`
+
+Static and target tools return bounded summaries by default, including counts,
+top candidates, and absolute paths to the complete JSON artifacts. Set `full`
+only when the caller can ingest the complete report. Dynamic tools expose
+sessions, split-aware installation, app/runtime state, deep links, bounded
+logcat, emulator checkpoints, UI state, Frida processes/scripts, proxy
+configuration, and evidence. Failures return:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "abi_mismatch",
+    "message": "the downloaded APK set has no native ABI supported by this device",
+    "recoverable": true,
+    "hints": ["Download a matching Play split."],
+    "context": {}
+  }
+}
+```
+
+Agents should follow the hints and retry the failed operation. They should not
+modify Golem during a target engagement unless the failure is itself a
+reproducible Golem defect.

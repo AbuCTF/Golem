@@ -23,7 +23,34 @@ works on arch, debian/ubuntu, fedora, opensuse, void, alpine.
 
 flags: `--no-system`, `--no-sdk`, `--no-static`, `--verify`.
 
+The Python package and CLI also use host-native Android SDK paths on Linux,
+macOS, and Windows. `setup.sh` is the Linux bootstrap; on other hosts install
+the Android SDK/tooling normally and use `pip install -e '.[all,dev]'`.
+
 ### Quick start
+
+Prepare the latest Play build for the default x86_64 emulator:
+
+```bash
+golem doctor
+golem target com.example.app --workspace ./targets/com.example.app
+```
+
+This resolves the current Play version, downloads and validates its base/split
+APK set with `gplaydl`, decompiles every DEX with JADX, decodes every base/split
+manifest and Smali tree with apktool, and writes `target.json`, `analysis.json`,
+and a source-linked `review.md` queue. To install and launch in the same command:
+
+```bash
+golem target com.example.app \
+  --workspace ./targets/com.example.app \
+  --session example-test \
+  --headed
+```
+
+Use `--arch arm64` for an arm64 physical device. Golem checks the APK/device
+ABI intersection before installation and returns a specific recovery hint for
+missing splits, signing conflicts, version downgrades, and storage failures.
 
 #### CLI
 
@@ -45,14 +72,25 @@ golem health test-phone
 golem shell test-phone "pm list packages -3"
 golem install test-phone target.apk
 golem launch test-phone com.target.app
+golem app-info test-phone com.target.app
+golem logcat test-phone --package com.target.app --clear
+golem deeplink test-phone 'example://open/item'
 golem cert-install test-phone
 golem proxy-on test-phone --port 8082
 golem proxy-off test-phone
 golem frida-scripts
+golem instrument test-phone com.target.app network_monitor intent_intercept --duration 15
+golem frida-messages test-phone --script network_monitor --json
+golem checkpoint test-phone save before-login
 golem persona "hunt-seed-001"
 golem evidence test-phone list
 golem evidence test-phone capture --desc "login screen"
 golem analyze target.apk
+golem analyze base.apk config.x86_64.apk config.xxhdpi.apk
+golem doctor --profile dynamic --json
+golem pull com.example.app --arch x86_64
+golem target com.example.app --session test-phone --headed
+golem experiment test-phone start "exported service" "an untrusted caller can write a private marker"
 golem close test-phone
 golem destroy test-phone
 
@@ -103,11 +141,16 @@ async with Pool() as pool:
     await s.app_start("com.target.app")
     apps = await s.app_list()
 
-    # frida instrumentation
-    await s.frida_attach("com.target.app")
-    await s.frida_load("ssl_bypass", "crypto_monitor")
+    # atomic early instrumentation: spawn paused, load hooks, resume
+    await s.frida_instrument("com.target.app", "network_monitor", "crypto_monitor")
     messages = await s.frida_messages("crypto_monitor")
     await s.frida_detach()
+
+    # bounded runtime diagnostics and reproducible reset points
+    await s.logcat(clear=True)
+    await s.open_uri("example://open/item")
+    logs = await s.logcat(package="com.target.app", lines=500)
+    await s.checkpoint("save", "before-login")
 
     # proxy + cert
     await s.proxy_install_cert()
@@ -152,8 +195,8 @@ async with Pool() as pool:
 from golem.bbp_bridge import GolemHuntSession
 
 async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hunt:
-    await hunt.setup("com.opensea.app", apk_path="opensea.apk")
-    await hunt.instrument(["ssl_bypass", "crypto_monitor", "intent_intercept"])
+    await hunt.prepare("com.opensea.app", workspace="./targets/com.opensea.app")
+    await hunt.instrument(["network_monitor", "crypto_monitor", "intent_intercept"])
 
     elements = await hunt.observe()
     await hunt.tap("Sign in")
@@ -175,19 +218,22 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 
 | Feature | Description |
 |---------|-------------|
-| **Device management** | AVD create/boot/shutdown + physical device support |
+| **Device management** | AVD create/boot/shutdown/checkpoints + USB/network ADB devices with runtime ABI discovery |
 | **Session isolation** | Separate profile dir, u2 connection, Frida bridge, proxy per session |
 | **UI automation** | observe, tap, type, fill, press, swipe, scroll_to, wait_element |
 | **Screen diffing** | What changed between observations (activity, elements, count) |
 | **Context tracking** | Ring buffer of screen states (50) and actions (200) |
-| **Frida instrumentation** | 7 scripts: SSL bypass, root/emulator bypass, crypto monitor, WebView dump, intent intercept, SharedPrefs monitor |
+| **Frida instrumentation** | Atomic spawn/load/resume, attach retries, process discovery, detach diagnostics, and eight reusable scripts |
+| **Runtime diagnostics** | Bounded package-aware logcat, installed/runtime metadata, deep-link launches, and clean state checkpoints |
 | **Traffic interception** | mitmproxy with tmpfs CA cert install for Android 11+ |
-| **Static analysis** | apktool + jadx + APKiD, secret scanner, endpoint extractor, WebView bridge finder, manifest parser |
+| **Play acquisition** | Latest/version-pinned `gplaydl` downloads, split validation, hashes, ABI inventory, versioned workspaces |
+| **Static analysis** | Whole split-set JADX plus apktool Smali, APKiD, redacted secret locations, endpoints, manifest security context, source-linked review queue |
 | **Device personas** | 6 real device profiles, 6 carriers, seeded PRNG for consistent fingerprints |
 | **Evidence store** | Screenshot, traffic, Frida, shell, observe capture with index |
 | **Health monitoring** | Battery, memory, disk, u2 responsiveness, periodic checks |
 | **Multi-session** | Parallel observe/screenshot/action, SessionGroup, cross-account testing |
-| **MCP server** | 19 tools for agent integration via stdio |
+| **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
+| **MCP server** | 40 acquisition, analysis, experiment, UI, runtime, Frida, proxy, health, and evidence tools over stdio; large reports default to bounded summaries |
 | **JSON-RPC daemon** | Unix socket server for persistent session management |
 | **BBP bridge** | GolemHuntSession for bug-bounty harness integration |
 
@@ -202,6 +248,7 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | `webview_dump` | addJavascriptInterface, loadUrl, evaluateJavascript, shouldOverrideUrlLoading |
 | `intent_intercept` | startActivity, sendBroadcast, startService, ContentResolver.query, deep links |
 | `sharedprefs_monitor` | getString/putString reads and writes with interesting-key filtering |
+| `network_monitor` | passive URL, Android/OkHttp connection, response, error, and cleartext-policy diagnostics with query redaction |
 
 ### Device personas
 
@@ -215,6 +262,9 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | OPPO A58 | OPPO MediaTek |
 
 each persona bundles matching IMEI, Android ID, build props, SIM info, carrier. same seed = same identity.
+
+See [Agent workflow](docs/agent-workflow.md) for the artifact contract,
+recovery rules, and a complete acquisition-to-report sequence.
 
 ### License
 

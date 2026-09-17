@@ -46,15 +46,17 @@ package "Context & Evidence" as ctx #16213e {
     component "**ContextTracker**\nscreen ring buffer (50)\nscreen diffing\naction log (200)" as context
     component "**EvidenceStore**\nscreenshot · traffic · frida\nshell · observe · custom\nindex.json per session" as evidence
     component "**HealthMonitor**\nbattery · mem · disk · u2\nperiodic background checks" as health
+    component "**ExperimentStore**\nhypothesis · precondition · action\nobservation · reset · outcome" as experiment
 }
 
-package "Static Analysis" as analysis #16213e {
-    component "**APK Pipeline**\napktool + jadx + APKiD\nsecret scanner · endpoint extractor\nWebView bridge finder\nmanifest parser" as apk_analysis
+package "Target Preparation" as analysis #16213e {
+    component "**Play Acquisition**\ngplaydl latest/pinned version\nbase + splits · ABI · SHA-256\nversioned artifact manifest" as acquisition
+    component "**APK Pipeline**\nwhole split-set jadx · apktool · APKiD\nredacted secret locations · endpoints\nmanifest security context · review queue" as apk_analysis
 }
 
 package "Interface Layer" as iface #16213e {
-    component "**CLI**\nargparse · 25 commands\ngolem create/observe/tap/..." as cli
-    component "**MCP Server**\n19 tools · stdio transport\ngolem_observe/tap/type/..." as mcp
+    component "**CLI**\nargparse · human + JSON output\ntarget/doctor/instrument/checkpoint/..." as cli
+    component "**MCP Server**\n40 bounded tools · stdio transport\nstructured errors + artifact paths" as mcp
     component "**JSON-RPC Daemon**\nUnix socket\n~/.golem/golem.sock" as daemon
 }
 
@@ -88,6 +90,7 @@ bbp -up-> pool : GolemHuntSession
 persona -up-> sa : apply fingerprint
 
 apk_analysis -[hidden]right-> persona
+acquisition -right-> apk_analysis : install set
 
 note bottom of pool
   **Isolation guarantees**
@@ -112,9 +115,10 @@ legend right
   |= Component |= Technology |
   | Device | AVD emulator / physical |
   | UI automation | uiautomator2 |
-  | Instrumentation | Frida 16.x |
+  | Instrumentation | Frida 17.x + bridge compiler |
   | Traffic | mitmproxy |
-  | Static | apktool + jadx + APKiD |
+  | Acquisition | gplaydl + aapt + apksigner |
+  | Static | whole-set apktool + jadx + APKiD |
   | Persona | seeded PRNG |
   | Daemon | asyncio Unix socket |
   | MCP | mcp.server (stdio) |

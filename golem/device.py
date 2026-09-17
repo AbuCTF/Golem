@@ -7,16 +7,17 @@ that Session uses for all interaction (uiautomator2, Frida, etc).
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import shutil
+import os
+import re
 import subprocess
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from golem import config
+from golem.errors import GolemError
+from golem.runner import run
 
 log = logging.getLogger(__name__)
 
@@ -62,16 +63,16 @@ class Device(ABC):
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "adb", "-s", serial, "shell", "getprop", "sys.boot_completed",
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                result = await run(
+                    ["adb", "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                    check=False,
+                    timeout=10,
                 )
-                out, _ = await proc.communicate()
-                if out.strip() == b"1":
+                if result.stdout.strip() == "1":
                     log.info("device %s boot complete", serial)
                     return
-            except Exception:
-                pass
+            except GolemError as exc:
+                log.debug("device %s not ready yet: %s", serial, exc.code)
             await asyncio.sleep(2)
         raise TimeoutError(f"device {serial} did not boot within {timeout}s")
 
@@ -150,18 +151,11 @@ class AVDDevice(Device):
 
     def _snapshot_exists(self, snap_name: str) -> bool:
         """Check if a named snapshot exists in the AVD directory."""
-        import os
-        avd_home = os.environ.get("ANDROID_AVD_HOME")
-        if not avd_home:
-            xdg = os.environ.get("XDG_CONFIG_HOME")
-            if xdg:
-                avd_home = os.path.join(xdg, ".android", "avd")
-            else:
-                avd_home = os.path.join(os.path.expanduser("~"), ".android", "avd")
-        snap_dir = Path(avd_home) / f"{self._avd_name}.avd" / "snapshots" / snap_name
+        snap_dir = config.default_avd_home() / f"{self._avd_name}.avd" / "snapshots" / snap_name
         return snap_dir.is_dir()
 
     async def _boot_with_gpu(self, gpu: str, *, extra_snapshot_args: list[str] | None = None) -> str:
+        known_before = await self._list_emulator_serials()
         cmd = [
             str(config.EMULATOR_BIN),
             "-avd", self._avd_name,
@@ -180,14 +174,24 @@ class AVDDevice(Device):
         cmd.extend(self.extra_args)
 
         log.info("booting AVD %s: %s", self._avd_name, " ".join(cmd))
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self._sdk_env(),
-        )
+        log_dir = config.GOLEM_HOME / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        emulator_log = log_dir / f"{self._avd_name}.log"
+        with emulator_log.open("ab", buffering=0) as log_handle:
+            process_options = {
+                "stdout": log_handle,
+                "stderr": asyncio.subprocess.STDOUT,
+                "env": self._sdk_env(),
+            }
+            if os.name == "nt":
+                process_options["creationflags"] = (
+                    subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                )
+            else:
+                process_options["start_new_session"] = True
+            self._process = await asyncio.create_subprocess_exec(*cmd, **process_options)
 
-        return await self._find_serial()
+        return await self._find_serial(known_before=known_before, log_path=emulator_log)
 
     async def _post_boot_setup(self) -> None:
         """One-time fixes after boot: disable captive portal false alarm."""
@@ -195,10 +199,10 @@ class AVDDevice(Device):
             "settings put global captive_portal_detection_enabled 0",
             "settings put global captive_portal_mode 0",
         ]:
-            await asyncio.create_subprocess_exec(
-                "adb", "-s", self._serial, "shell", cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+            await run(
+                ["adb", "-s", self._serial, "shell", cmd],
+                check=False,
+                timeout=15,
             )
 
     async def shutdown(self) -> None:
@@ -206,21 +210,22 @@ class AVDDevice(Device):
             self._serial = await self._find_existing_serial()
         if self._serial:
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "adb", "-s", self._serial, "emu", "kill",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                await run(
+                    ["adb", "-s", self._serial, "emu", "kill"],
+                    check=False,
+                    timeout=5,
                 )
-                await asyncio.wait_for(proc.wait(), timeout=5)
                 await asyncio.sleep(2)
-            except Exception:
-                pass
+            except GolemError as exc:
+                log.debug("emulator console shutdown failed: %s", exc.code)
         if self._process:
             try:
                 self._process.terminate()
                 await asyncio.wait_for(self._process.wait(), timeout=10)
-            except Exception:
-                self._process.kill()
+            except (ProcessLookupError, asyncio.TimeoutError):
+                if self._process.returncode is None:
+                    self._process.kill()
+                    await self._process.wait()
             self._process = None
         self._serial = None
         log.info("AVD %s shut down", self._avd_name)
@@ -260,17 +265,36 @@ class AVDDevice(Device):
         )
 
     async def snapshot_save(self, snap_name: str = "default") -> None:
-        await asyncio.create_subprocess_exec(
+        _validate_snapshot_name(snap_name)
+        result = await run([
             "adb", "-s", self.serial(), "emu", "avd", "snapshot", "save", snap_name,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
+        ], check=False, timeout=120)
+        if result.returncode != 0 or "error" in result.stdout.lower():
+            raise GolemError(
+                "snapshot_save_failed",
+                f"the emulator could not save checkpoint {snap_name!r}",
+                hints=["Wait for the emulator to become idle and retry."],
+                context=result.to_dict(),
+            )
         log.info("snapshot '%s' saved for %s", snap_name, self._avd_name)
 
     async def snapshot_load(self, snap_name: str = "default") -> None:
-        await asyncio.create_subprocess_exec(
+        _validate_snapshot_name(snap_name)
+        if not self._snapshot_exists(snap_name):
+            raise GolemError(
+                "snapshot_missing",
+                f"checkpoint {snap_name!r} does not exist for {self._avd_name}",
+            )
+        result = await run([
             "adb", "-s", self.serial(), "emu", "avd", "snapshot", "load", snap_name,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
+        ], check=False, timeout=120)
+        if result.returncode != 0 or "error" in result.stdout.lower():
+            raise GolemError(
+                "snapshot_load_failed",
+                f"the emulator could not load checkpoint {snap_name!r}",
+                context=result.to_dict(),
+            )
+        await self.wait_boot()
         log.info("snapshot '%s' loaded for %s", snap_name, self._avd_name)
 
     async def _ensure_avd_exists(self) -> None:
@@ -318,25 +342,30 @@ class AVDDevice(Device):
 
         log.info("AVD %s created", self._avd_name)
 
-    async def _find_serial(self, timeout: int = 90) -> str:
+    async def _find_serial(
+        self,
+        timeout: int = 90,
+        *,
+        known_before: set[str] | None = None,
+        log_path: Path | None = None,
+    ) -> str:
         """Wait for our new emulator to appear in adb devices."""
         deadline = asyncio.get_running_loop().time() + timeout
-        known_before = await self._list_emulator_serials()
+        if known_before is None:
+            known_before = await self._list_emulator_serials()
         while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(2)
             if self._process and self._process.returncode is not None:
-                stderr = b""
-                try:
-                    stderr = await self._process.stderr.read()
-                except Exception:
-                    pass
+                detail = ""
+                if log_path and log_path.exists():
+                    detail = log_path.read_text(errors="replace")[-2000:]
                 raise RuntimeError(
-                    f"emulator exited with code {self._process.returncode}: {stderr.decode(errors='replace')[:500]}"
+                    f"emulator exited with code {self._process.returncode}: {detail}"
                 )
             current = await self._list_emulator_serials()
             new = current - known_before
             if new:
-                serial = sorted(new)[0]
+                serial = min(new)
                 log.info("AVD %s connected as %s", self._avd_name, serial)
                 return serial
         raise TimeoutError(f"AVD {self._avd_name} did not appear in adb devices within {timeout}s")
@@ -364,23 +393,15 @@ class AVDDevice(Device):
         serials = set()
         for line in out.decode().splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[0].startswith("emulator-"):
+            if len(parts) >= 2 and parts[0].startswith("emulator-") and parts[1] == "device":
                 serials.add(parts[0])
         return serials
 
     def _sdk_env(self) -> dict[str, str]:
-        import os
         env = os.environ.copy()
         env["ANDROID_HOME"] = str(config.ANDROID_HOME)
         env["ANDROID_SDK_ROOT"] = str(config.ANDROID_HOME)
-        avd_home = os.environ.get("ANDROID_AVD_HOME")
-        if not avd_home:
-            xdg = os.environ.get("XDG_CONFIG_HOME")
-            if xdg:
-                avd_home = os.path.join(xdg, ".android", "avd")
-            else:
-                avd_home = os.path.join(os.path.expanduser("~"), ".android", "avd")
-        env["ANDROID_AVD_HOME"] = avd_home
+        env["ANDROID_AVD_HOME"] = str(config.default_avd_home())
         return env
 
 
@@ -407,9 +428,10 @@ class PhysicalDevice(Device):
 
     async def shutdown(self) -> None:
         if ":" in self._serial_str:
-            await asyncio.create_subprocess_exec(
-                "adb", "disconnect", self._serial_str,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            await run(
+                ["adb", "disconnect", self._serial_str],
+                check=False,
+                timeout=15,
             )
 
     async def is_running(self) -> bool:
@@ -422,9 +444,14 @@ class PhysicalDevice(Device):
 
     async def info(self) -> DeviceInfo:
         running = await self.is_running()
-        model = api = None
+        model = api = arch = None
+        rooted = False
         if running:
-            for prop, target in [("ro.product.model", "model"), ("ro.build.version.sdk", "api")]:
+            for prop, target in [
+                ("ro.product.model", "model"),
+                ("ro.build.version.sdk", "api"),
+                ("ro.product.cpu.abi", "arch"),
+            ]:
                 proc = await asyncio.create_subprocess_exec(
                     "adb", "-s", self._serial_str, "shell", "getprop", prop,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -438,14 +465,22 @@ class PhysicalDevice(Device):
                         api = int(val)
                     except ValueError:
                         pass
+                elif target == "arch":
+                    arch = val
+            uid = await run(
+                ["adb", "-s", self._serial_str, "shell", "id", "-u"],
+                check=False,
+                timeout=10,
+            )
+            rooted = uid.stdout.strip() == "0"
         return DeviceInfo(
             serial=self._serial_str,
             name=self.name,
             backend="physical",
             api_level=api,
             model=model,
-            arch="arm64",
-            rooted=False,
+            arch=arch,
+            rooted=rooted,
             state="online" if running else "offline",
         )
 
@@ -470,7 +505,7 @@ def create_device(name: str, spec: str, **kwargs) -> Device:
     elif backend == "physical":
         if len(parts) < 2:
             raise ValueError("physical device requires serial: 'physical:SERIAL'")
-        return PhysicalDevice(name, serial=parts[1])
+        return PhysicalDevice(name, serial=spec.split(":", 1)[1])
     elif backend == "usb":
         return PhysicalDevice(name, serial=_find_usb_device())
     else:
@@ -479,10 +514,18 @@ def create_device(name: str, spec: str, **kwargs) -> Device:
 
 def _find_usb_device() -> str:
     result = subprocess.run(
-        ["adb", "devices"], capture_output=True, text=True
+        ["adb", "devices"], capture_output=True, text=True, check=False
     )
     for line in result.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[1] == "device" and not parts[0].startswith("emulator-"):
             return parts[0]
     raise RuntimeError("no USB device found — connect a device or use 'avd' backend")
+
+
+def _validate_snapshot_name(name: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+        raise GolemError(
+            "invalid_snapshot_name",
+            "checkpoint names may contain only letters, numbers, dot, dash, and underscore",
+        )

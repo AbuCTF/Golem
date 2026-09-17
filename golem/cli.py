@@ -7,12 +7,10 @@ import asyncio
 import json
 import logging
 import sys
-import textwrap
 
 from golem import __version__
 
-
-HELP_TEXT = f"""\
+HELP_TEXT = """\
 usage: golem [options] <command> [<args>]
 
 instrumented android session orchestrator
@@ -44,6 +42,10 @@ app management:
   install         install an APK
   launch          launch an app by package name
   stop            stop a running app
+  app-info        show installed paths, version, and running processes
+  app-clear       reset an app's private state
+  deeplink        open a URI through Android's VIEW intent
+  logcat          clear or dump a bounded runtime log window
   apps            list installed apps
   shell           run shell command on device
 
@@ -52,13 +54,21 @@ instrumentation:
   proxy-on        configure device to use proxy
   proxy-off       remove proxy from device
   intercept       one-command traffic interception (cert + proxy + capture)
+  instrument      atomically attach/spawn, load Frida scripts, and resume
+  frida-messages  read bounded messages from loaded scripts
+  frida-processes list processes visible to Frida
   frida-scripts   list available Frida scripts
+  checkpoint      save or restore an emulator checkpoint
 
 analysis:
+  doctor          diagnose acquisition, static, emulator, Frida, proxy, and MCP readiness
+  pull            download the latest Play Store APK and split set with gplaydl
+  target          acquire, analyze, optionally install, and launch a target
   analyze         run static analysis on an APK
   persona         generate a device persona from a seed
   health          show device health status
   evidence        manage evidence items
+  experiment      record hypotheses, actions, observations, and conclusions
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -67,6 +77,17 @@ daemon:
 other:
   sdk             manage Android SDK
 """
+
+
+def _capture_duration(value: str) -> float:
+    """Parse a bounded Frida message-capture duration for argparse."""
+    try:
+        duration = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("duration must be a number") from exc
+    if not 0 <= duration <= 3600:
+        raise argparse.ArgumentTypeError("duration must be between 0 and 3600 seconds")
+    return duration
 
 
 def main():
@@ -150,6 +171,30 @@ def main():
     p.add_argument("name")
     p.add_argument("package")
 
+    # app-info
+    p = sub.add_parser("app-info")
+    p.add_argument("name")
+    p.add_argument("package")
+
+    # app-clear
+    p = sub.add_parser("app-clear")
+    p.add_argument("name")
+    p.add_argument("package")
+
+    # deeplink
+    p = sub.add_parser("deeplink")
+    p.add_argument("name")
+    p.add_argument("uri")
+    p.add_argument("--json", action="store_true")
+
+    # logcat
+    p = sub.add_parser("logcat")
+    p.add_argument("name")
+    p.add_argument("--package")
+    p.add_argument("--lines", type=int, default=500)
+    p.add_argument("--clear", action="store_true")
+    p.add_argument("--json", action="store_true")
+
     # apps
     p = sub.add_parser("apps")
     p.add_argument("name")
@@ -206,6 +251,30 @@ def main():
     p_ev_cap.add_argument("--desc", default="", help="description")
     p_ev_sub.add_parser("count")
 
+    # experiment
+    p = sub.add_parser("experiment")
+    p.add_argument("name", help="session name used for the persistent ledger")
+    p_exp_sub = p.add_subparsers(dest="experiment_cmd", required=True)
+    p_exp_list = p_exp_sub.add_parser("list")
+    p_exp_list.add_argument("--status", choices=["open", "proven", "rejected", "inconclusive", "blocked"])
+    p_exp_list.add_argument("--json", action="store_true")
+    p_exp_start = p_exp_sub.add_parser("start")
+    p_exp_start.add_argument("title")
+    p_exp_start.add_argument("hypothesis")
+    p_exp_start.add_argument("--scope", default="")
+    p_exp_start.add_argument("--json", action="store_true")
+    p_exp_record = p_exp_sub.add_parser("record")
+    p_exp_record.add_argument("id")
+    p_exp_record.add_argument("kind", choices=["precondition", "action", "observation", "reset", "note"])
+    p_exp_record.add_argument("text")
+    p_exp_record.add_argument("--evidence", action="append", default=[])
+    p_exp_record.add_argument("--json", action="store_true")
+    p_exp_finish = p_exp_sub.add_parser("finish")
+    p_exp_finish.add_argument("id")
+    p_exp_finish.add_argument("outcome", choices=["proven", "rejected", "inconclusive", "blocked"])
+    p_exp_finish.add_argument("conclusion")
+    p_exp_finish.add_argument("--json", action="store_true")
+
     # persona
     p = sub.add_parser("persona")
     p.add_argument("seed", help="seed string for consistent identity")
@@ -214,10 +283,81 @@ def main():
     # frida-scripts
     sub.add_parser("frida-scripts")
 
+    # instrument
+    p = sub.add_parser("instrument")
+    p.add_argument("name")
+    p.add_argument("package")
+    p.add_argument("scripts", nargs="+")
+    p.add_argument("--attach", action="store_true", help="attach to a running process instead of spawning early")
+    p.add_argument(
+        "--duration",
+        type=_capture_duration,
+        default=10,
+        help="seconds to collect messages before detaching (default: 10; use 0 for load check only)",
+    )
+    p.add_argument("--json", action="store_true")
+
+    # frida-messages
+    p = sub.add_parser("frida-messages")
+    p.add_argument("name")
+    p.add_argument("--script")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+
+    # frida-processes
+    p = sub.add_parser("frida-processes")
+    p.add_argument("name")
+    p.add_argument("--match", default="")
+    p.add_argument("--json", action="store_true")
+
+    # checkpoint
+    p = sub.add_parser("checkpoint")
+    p.add_argument("name")
+    p.add_argument("action", choices=["save", "load"])
+    p.add_argument("checkpoint_name")
+    p.add_argument("--json", action="store_true")
+
     # analyze
     p = sub.add_parser("analyze")
-    p.add_argument("apk", help="path to APK file")
+    p.add_argument("apk", nargs="+", help="base APK followed by any split APKs")
     p.add_argument("--output", "-o", help="output directory")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
+    # doctor
+    p = sub.add_parser("doctor")
+    p.add_argument(
+        "--profile",
+        choices=["full", "acquire", "static", "install", "dynamic", "proxy"],
+        default="full",
+    )
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
+    # pull
+    p = sub.add_parser("pull")
+    p.add_argument("package", help="Google Play package ID")
+    p.add_argument("--output", "-o", help="download directory")
+    p.add_argument("--arch", default="x86_64", help="arm64, armv7, x86, x86_64, or tv")
+    p.add_argument("--locale", action="append", default=[], help="additional locale; repeat as needed")
+    p.add_argument("--version-code", type=int, help="specific version code (latest when omitted)")
+    p.add_argument("--no-splits", action="store_true")
+    p.add_argument("--no-extras", action="store_true")
+    p.add_argument("--dm", action="store_true", help="download Play DEX metadata")
+    p.add_argument("--email", help="select a linked gplaydl account")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
+    # target
+    p = sub.add_parser("target")
+    p.add_argument("package", help="Google Play package ID")
+    p.add_argument("--workspace", "-o", help="versioned target workspace")
+    p.add_argument("--arch", default="x86_64", help="ABI requested from Play")
+    p.add_argument("--locale", action="append", default=[], help="additional locale; repeat as needed")
+    p.add_argument("--version-code", type=int, help="specific version code (latest when omitted)")
+    p.add_argument("--no-static", action="store_true", help="acquire only")
+    p.add_argument("--no-extras", action="store_true")
+    p.add_argument("--session", help="install and launch in this session, creating it when absent")
+    p.add_argument("--device", default="avd", help="device spec used when creating --session")
+    p.add_argument("--headed", action="store_true", help="show a newly created emulator")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
     # daemon
     sub.add_parser("daemon")
@@ -255,15 +395,109 @@ def main():
         mcp_main()
         return
 
-    asyncio.run(_run(args))
+    try:
+        asyncio.run(_run(args))
+    except Exception as exc:
+        from golem.errors import GolemError
+
+        error = exc if isinstance(exc, GolemError) else GolemError(
+            "unexpected_error",
+            str(exc) or type(exc).__name__,
+            hints=["Retry with --verbose to include the Python traceback."],
+            context={"exception_type": type(exc).__name__},
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(error.to_dict(), indent=2), file=sys.stderr)
+        else:
+            print(f"error: {error}", file=sys.stderr)
+        if args.verbose and not isinstance(exc, GolemError):
+            raise
+        raise SystemExit(2) from exc
 
 
 async def _run(args):
     from golem.pool import Pool
-    from golem import config
 
     if args.command == "sdk":
         await _cmd_sdk(args)
+        return
+
+    if args.command == "doctor":
+        from golem.doctor import diagnose
+        report = await diagnose(profile=args.profile)
+        print(json.dumps(report.to_dict(), indent=2) if args.json else report.render())
+        return
+
+    if args.command == "experiment":
+        from golem.experiments import ExperimentStore
+        store = ExperimentStore(args.name)
+        if args.experiment_cmd == "list":
+            experiments = store.list(status=args.status)
+            if args.json:
+                print(json.dumps([item.to_dict() for item in experiments], indent=2))
+            elif not experiments:
+                print("no experiments")
+            else:
+                for item in experiments:
+                    print(f"{item.id}  {item.status:12s}  {item.title}")
+        elif args.experiment_cmd == "start":
+            experiment = store.start(args.title, args.hypothesis, scope=args.scope)
+            print(json.dumps(experiment.to_dict(), indent=2) if args.json else experiment.id)
+        elif args.experiment_cmd == "record":
+            experiment = store.record(args.id, args.kind, args.text, evidence_ids=args.evidence)
+            print(json.dumps(experiment.to_dict(), indent=2) if args.json else f"recorded {args.kind} in {args.id}")
+        elif args.experiment_cmd == "finish":
+            experiment = store.finish(args.id, args.outcome, args.conclusion)
+            print(json.dumps(experiment.to_dict(), indent=2) if args.json else f"{args.id}: {args.outcome}")
+        return
+
+    if args.command == "pull":
+        from golem.acquire import pull_from_play
+        result = await pull_from_play(
+            args.package,
+            output_dir=args.output,
+            arch=args.arch,
+            locales=args.locale,
+            version_code=args.version_code,
+            include_splits=not args.no_splits,
+            include_extras=not args.no_extras,
+            dex_metadata=args.dm,
+            email=args.email,
+        )
+        print(json.dumps(result.to_dict(), indent=2) if args.json else result.summary())
+        return
+
+    if args.command == "target":
+        from golem.target import prepare_target
+        result = await prepare_target(
+            args.package,
+            workspace=args.workspace,
+            arch=args.arch,
+            locales=args.locale,
+            version_code=args.version_code,
+            run_static=not args.no_static,
+            include_extras=not args.no_extras,
+        )
+        payload = result.to_dict()
+        if args.session:
+            async with Pool() as target_pool:
+                known = {item["name"] for item in target_pool.list()}
+                if args.session in known:
+                    session = await target_pool.get(args.session, launch=True)
+                else:
+                    session = await target_pool.create(
+                        args.session,
+                        device_spec=args.device,
+                        headless=not args.headed,
+                    )
+                install = await session.app_install(result.acquisition.install_set)
+                state = await session.app_start(args.package)
+                payload["dynamic"] = {
+                    "session": args.session,
+                    "install": install,
+                    "screen_state": state,
+                }
+        print(json.dumps(payload, indent=2, default=str) if args.json else result.summary())
         return
 
     async with Pool() as pool:
@@ -373,6 +607,30 @@ async def _run(args):
             await session.app_stop(args.package)
             print(f"stopped {args.package}")
 
+        elif cmd == "app-info":
+            session = await pool.get(args.name, launch=True)
+            print(json.dumps(await session.app_runtime_info(args.package), indent=2))
+
+        elif cmd == "app-clear":
+            session = await pool.get(args.name, launch=True)
+            await session.app_clear(args.package)
+            print(f"cleared {args.package}")
+
+        elif cmd == "deeplink":
+            session = await pool.get(args.name, launch=True)
+            result = await session.open_uri(args.uri)
+            print(json.dumps(result, indent=2) if args.json else result["stdout"].rstrip())
+
+        elif cmd == "logcat":
+            session = await pool.get(args.name, launch=True)
+            result = await session.logcat(package=args.package, lines=args.lines, clear=args.clear)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif result.get("cleared"):
+                print("logcat cleared")
+            else:
+                print("\n".join(result["lines"]))
+
         elif cmd == "apps":
             session = await pool.get(args.name, launch=True)
             apps = await session.app_list()
@@ -429,7 +687,7 @@ async def _run(args):
             print(f"mitmproxy listening on 127.0.0.1:{args.port}")
             await session.proxy_configure(host=args.host, port=args.port)
             print(f"device proxied → {args.host}:{args.port}")
-            print(f"capturing traffic... (ctrl-c to stop)")
+            print("capturing traffic... (ctrl-c to stop)")
             try:
                 await asyncio.Event().wait()
             except (KeyboardInterrupt, asyncio.CancelledError):
@@ -488,10 +746,49 @@ async def _run(args):
             for s in scripts:
                 print(f"  {s}")
 
+        elif cmd == "instrument":
+            session = await pool.get(args.name, launch=True)
+            result = await session.frida_instrument(
+                args.package,
+                *args.scripts,
+                spawn=not args.attach,
+            )
+            if args.duration:
+                await asyncio.sleep(args.duration)
+            result["messages"] = (await session.frida_messages())[-250:]
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(f"loaded {', '.join(args.scripts)} ({result['mode']}); collected {len(result['messages'])} messages")
+                for message in result["messages"]:
+                    print(json.dumps(message, default=str))
+
+        elif cmd == "frida-messages":
+            session = await pool.get(args.name, launch=True)
+            messages = await session.frida_messages(args.script)
+            messages = messages[-max(1, min(args.limit, 1000)):]
+            print(json.dumps(messages, indent=2, default=str) if args.json else "\n".join(json.dumps(item, default=str) for item in messages))
+
+        elif cmd == "frida-processes":
+            session = await pool.get(args.name, launch=True)
+            processes = await session.frida_processes()
+            if args.match:
+                processes = [item for item in processes if args.match.lower() in item["name"].lower()]
+            if args.json:
+                print(json.dumps(processes, indent=2))
+            else:
+                for process in processes:
+                    print(f"{process['pid']:8d}  {process['name']}")
+
+        elif cmd == "checkpoint":
+            session = await pool.get(args.name, launch=True)
+            result = await session.checkpoint(args.action, args.checkpoint_name)
+            print(json.dumps(result, indent=2) if args.json else f"checkpoint {args.checkpoint_name} {args.action}d")
+
         elif cmd == "analyze":
-            from golem.static import analyze_apk
-            result = await analyze_apk(args.apk, output_dir=args.output)
-            print(result.summary())
+            from golem.static import analyze_apks
+            result = await analyze_apks(args.apk, output_dir=args.output)
+            print(json.dumps(result.to_dict(), indent=2, default=str) if args.json else result.summary())
 
 
 async def _cmd_sdk(args):

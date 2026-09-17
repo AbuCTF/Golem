@@ -193,6 +193,7 @@ install_python_package() {
     pip3 install -e ".[dev]" 2>&1 | tail -1
     pip3 install -e ".[proxy]" 2>&1 | tail -1 || warn "mitmproxy install failed - proxy features unavailable"
     pip3 install -e ".[mcp]" 2>&1 | tail -1 || warn "mcp install failed - mcp server unavailable"
+    pip3 install -e ".[play]" 2>&1 | tail -1 || warn "gplaydl install failed - Play acquisition unavailable"
     ok "golem $(python3 -c 'from golem import __version__; print(__version__)')"
 }
 
@@ -277,6 +278,7 @@ verify_install() {
     opt_check "apktool"         "command -v apktool"
     opt_check "jadx"            "command -v jadx"
     opt_check "apkid"           "python3 -c 'import apkid'"
+    opt_check "gplaydl"         "command -v gplaydl"
 
     echo ""
     if [ "$pass" -eq "$total" ]; then

@@ -18,16 +18,13 @@ Usage from the BBP harness:
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
 
+from golem.evidence import EvidenceStore
 from golem.pool import Pool
 from golem.session import Session
-from golem.evidence import EvidenceStore
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +68,7 @@ class GolemHuntSession:
         self._findings: list[HuntFinding] = []
         self._package: str | None = None
 
-    async def __aenter__(self) -> GolemHuntSession:
+    async def __aenter__(self) -> GolemHuntSession:  # noqa: PYI034 - Python 3.10 lacks typing.Self
         self._pool = Pool()
         await self._pool.__aenter__()
         self._session = await self._pool.create(
@@ -97,6 +94,29 @@ class GolemHuntSession:
     def evidence(self) -> EvidenceStore:
         return self.session.evidence
 
+    async def prepare(
+        self,
+        package: str,
+        *,
+        workspace: str | None = None,
+        arch: str = "x86_64",
+        version_code: int | None = None,
+        run_static: bool = True,
+    ) -> dict:
+        """Acquire, analyze, install, and launch a Play target in one harness call."""
+        from golem.target import prepare_target
+        target = await prepare_target(
+            package,
+            workspace=workspace,
+            arch=arch,
+            version_code=version_code,
+            run_static=run_static,
+        )
+        state = await self.setup(package, apk_path=target.acquisition.install_set)
+        result = target.agent_summary()
+        result["dynamic"] = {"session": self.hunt_id, "screen_state": state}
+        return result
+
     async def setup(self, package: str, *, apk_path: str | list[str] | None = None) -> dict:
         """Install and launch the target app."""
         self._package = package
@@ -106,17 +126,11 @@ class GolemHuntSession:
         log.info("hunt %s: launched %s", self.hunt_id, package)
         return state
 
-    async def instrument(self, scripts: list[str], *, spawn: bool = False) -> None:
+    async def instrument(self, scripts: list[str], *, spawn: bool = True) -> None:
         """Attach Frida and load instrumentation scripts."""
         if not self._package:
             raise RuntimeError("call setup() first")
-        if spawn:
-            pid = await self.session.frida_spawn(self._package)
-            await self.session.frida_load(*scripts)
-            self.session.frida_resume(pid)
-        else:
-            await self.session.frida_attach(self._package)
-            await self.session.frida_load(*scripts)
+        await self.session.frida_instrument(self._package, *scripts, spawn=spawn)
         log.info("hunt %s: instrumented with %s", self.hunt_id, scripts)
 
     async def observe(self) -> list:
@@ -153,6 +167,15 @@ class GolemHuntSession:
 
     async def frida_messages(self, script: str | None = None) -> list[dict]:
         return await self.session.frida_messages(script)
+
+    async def logcat(self, *, lines: int = 500, clear: bool = False) -> dict:
+        return await self.session.logcat(package=self._package, lines=lines, clear=clear)
+
+    async def open_uri(self, uri: str) -> dict:
+        return await self.session.open_uri(uri)
+
+    async def checkpoint(self, action: str, name: str) -> dict:
+        return await self.session.checkpoint(action, name)
 
     async def health_check(self) -> dict:
         return await self.session.health_check()
