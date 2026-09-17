@@ -24,6 +24,7 @@
 - Added a policy-gated cross-UID IPC probe backed by a reproducibly built, separately signed, permissionless instrumentation fixture.
 - Added strict component/provider ownership checks against installed manifests, complete actor/target identity records, content-URI path boundaries, bounded hashed provider output, neutral outcome semantics, and automatic fixture cleanup.
 - Exposed IPC probes through Python sessions, CLI, daemon JSON-RPC, and one bounded MCP tool.
+- Added deterministic `ipc_probe_plan` candidates to static reports, preserving per-filter intent data, effective permissions, export provenance, split-manifest sources, and an explicit unvalidated status.
 
 ## v0.7.1
 

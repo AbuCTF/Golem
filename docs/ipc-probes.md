@@ -79,3 +79,17 @@ before/after postcondition recorded as a separate experiment. Static exposure,
 framework acceptance, and temporal proximity are not promoted automatically.
 When `--experiment` is supplied, Golem appends action and observation events
 with the captured evidence but deliberately leaves the experiment open.
+
+## Static probe plans
+
+Static analysis adds `ipc_probe_plan` to `analysis.json` and a bounded sample to
+the agent summary. Candidates are deterministic and carry the exact runtime
+request schema, manifest provenance, effective permission, export basis, and
+the original intent-filter index. Actions, categories, and data URIs from
+different filters are never combined.
+
+The planner generates only explicit component baselines, bounded action or
+concrete deep-link variants, and read-only provider queries. It does not infer
+extras, issue provider writes, execute a candidate, or create a finding. Every
+candidate remains `unvalidated` until a policy-gated cross-UID experiment and
+an authoritative impact check are recorded.

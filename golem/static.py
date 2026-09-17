@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 class APKAnalysis:
     apk_path: str
     apk_paths: list[str] = field(default_factory=list)
+    report_schema_version: int = field(default=2, init=False)
     package_name: str | None = None
     version: str | None = None
     min_sdk: int | None = None
@@ -40,6 +41,8 @@ class APKAnalysis:
     receivers: list[str] = field(default_factory=list)
     providers: list[str] = field(default_factory=list)
     exported_components: list[dict] = field(default_factory=list)
+    declared_permissions: list[dict] = field(default_factory=list)
+    ipc_probe_plan: dict = field(default_factory=dict)
     deep_links: list[str] = field(default_factory=list)
     endpoints: list[str] = field(default_factory=list)
     secrets: list[dict] = field(default_factory=list)
@@ -72,6 +75,7 @@ class APKAnalysis:
         lines.append(f"version: {self.version}  sdk: {self.min_sdk}→{self.target_sdk}")
         lines.append(f"permissions: {len(self.permissions)}")
         lines.append(f"exported: {len(self.exported_components)}")
+        lines.append(f"IPC probe candidates: {len(self.ipc_probe_plan.get('candidates', []))}")
         lines.append(f"deep links: {len(self.deep_links)}")
         lines.append(f"endpoints: {len(self.endpoints)}")
         lines.append(f"secrets: {len(self.secrets)}")
@@ -98,6 +102,7 @@ class APKAnalysis:
             "counts": {
                 "permissions": len(self.permissions),
                 "exported_components": len(self.exported_components),
+                "ipc_probe_candidates": len(self.ipc_probe_plan.get("candidates", [])),
                 "deep_links": len(self.deep_links),
                 "endpoints": len(self.endpoints),
                 "secret_locations": len(self.secrets),
@@ -117,11 +122,16 @@ class APKAnalysis:
             "application_flags": self.application_flags,
             "stages": self.stages,
             "top_exported_components": self.exported_components[:limit],
+            "top_ipc_probe_candidates": self.ipc_probe_plan.get("candidates", [])[:limit],
             "top_deep_links": self.deep_links[:limit],
             "top_review_signals": self.review_signals[:limit],
             "top_chain_hypotheses": self.chain_hypotheses[:limit],
             "truncated": {
                 "exported_components": len(self.exported_components) > limit,
+                "ipc_probe_candidates": (
+                    self.ipc_probe_plan.get("truncated", False)
+                    or len(self.ipc_probe_plan.get("candidates", [])) > limit
+                ),
                 "deep_links": len(self.deep_links) > limit,
                 "review_signals": len(self.review_signals) > limit,
                 "chain_hypotheses": len(self.chain_hypotheses) > limit,
@@ -209,6 +219,9 @@ async def analyze_apks(
         if manifest.exists():
             _parse_manifest(manifest, analysis)
 
+    from golem.ipc_plan import build_static_ipc_probe_plan
+
+    analysis.ipc_probe_plan = build_static_ipc_probe_plan(analysis)
     _build_chain_hypotheses(analysis)
 
     report_path = out / "analysis.json"
@@ -867,6 +880,14 @@ def _is_boilerplate_url(url: str) -> bool:
     return any(s in url.lower() for s in skip)
 
 
+def _canonical_manifest_component(package: str, name: str) -> str:
+    if name.startswith("."):
+        return package + name
+    if "." not in name:
+        return f"{package}.{name}"
+    return name
+
+
 def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
     """Parse AndroidManifest.xml for security-relevant info."""
     import xml.etree.ElementTree as ET
@@ -899,6 +920,16 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
         name = attr(perm, "name")
         if name and name not in analysis.permissions:
             analysis.permissions.append(name)
+    for permission in root.findall("permission"):
+        name = attr(permission, "name")
+        if name:
+            declared = {
+                "name": name,
+                "protection_level": attr(permission, "protectionLevel"),
+                "manifest_path": str(manifest_path),
+            }
+            if declared not in analysis.declared_permissions:
+                analysis.declared_permissions.append(declared)
 
     # Components
     app = root.find("application")
@@ -936,12 +967,31 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
 
             exported = attr(comp, "exported")
             has_filter = comp.find("intent-filter") is not None
-            if exported == "true" or (exported is None and has_filter):
+            legacy_provider_export = (
+                tag == "provider"
+                and exported is None
+                and analysis.target_sdk is not None
+                and analysis.target_sdk <= 16
+            )
+            if exported == "true" or (exported is None and has_filter) or legacy_provider_export:
                 component = {
                     "type": tag,
                     "name": name,
+                    "canonical_component": _canonical_manifest_component(
+                        analysis.package_name or "", name
+                    ),
                     "exported": exported if exported is not None else "implicit",
+                    "exported_basis": (
+                        "explicit"
+                        if exported is not None
+                        else ("legacy-provider-default" if legacy_provider_export else "intent-filter")
+                    ),
                     "permission": attr(comp, "permission") or attr(app, "permission"),
+                    "permission_source": (
+                        "component"
+                        if attr(comp, "permission")
+                        else ("application" if attr(app, "permission") else "none")
+                    ),
                     "process": attr(comp, "process"),
                     "enabled": attr(comp, "enabled", "true"),
                     "manifest_path": str(manifest_path),
@@ -949,40 +999,72 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
                 if tag == "activity-alias":
                     component["target_activity"] = attr(comp, "targetActivity")
                 if tag == "provider":
+                    effective_permission = attr(comp, "permission") or attr(app, "permission")
                     component.update({
                         "authorities": attr(comp, "authorities"),
-                        "read_permission": attr(comp, "readPermission"),
-                        "write_permission": attr(comp, "writePermission"),
+                        "read_permission": attr(comp, "readPermission") or effective_permission,
+                        "write_permission": attr(comp, "writePermission") or effective_permission,
+                        "read_permission_source": (
+                            "provider_read"
+                            if attr(comp, "readPermission")
+                            else component["permission_source"]
+                        ),
+                        "write_permission_source": (
+                            "provider_write"
+                            if attr(comp, "writePermission")
+                            else component["permission_source"]
+                        ),
                         "grant_uri_permissions": attr(comp, "grantUriPermissions"),
                     })
                 if has_filter:
                     actions: set[str] = set()
                     categories: set[str] = set()
-                    for intent_filter in comp.findall("intent-filter"):
-                        actions.update(
-                            filter(None, (attr(action, "name") for action in intent_filter.findall("action")))
-                        )
-                        categories.update(
-                            filter(None, (attr(category, "name") for category in intent_filter.findall("category")))
-                        )
+                    intent_filters: list[dict] = []
+                    for filter_index, intent_filter in enumerate(comp.findall("intent-filter")):
+                        filter_actions = sorted(filter(None, (
+                            attr(action, "name")
+                            for action in intent_filter.findall("action")
+                        )))
+                        filter_categories = sorted(filter(None, (
+                            attr(category, "name")
+                            for category in intent_filter.findall("category")
+                        )))
+                        actions.update(filter_actions)
+                        categories.update(filter_categories)
+                        filter_data: list[dict] = []
                         for data in intent_filter.findall("data"):
                             scheme = attr(data, "scheme", "")
                             host = attr(data, "host", "")
                             port = attr(data, "port", "")
-                            path = (
-                                attr(data, "path", "")
-                                or attr(data, "pathPrefix", "")
-                                or attr(data, "pathPattern", "")
-                                or attr(data, "pathAdvancedPattern", "")
-                            )
+                            paths = {
+                                "path": attr(data, "path"),
+                                "path_prefix": attr(data, "pathPrefix"),
+                                "path_pattern": attr(data, "pathPattern"),
+                                "path_advanced_pattern": attr(data, "pathAdvancedPattern"),
+                            }
+                            path = next((value for value in paths.values() if value), "")
+                            filter_data.append({
+                                "scheme": scheme or None,
+                                "host": host or None,
+                                "port": port or None,
+                                "mime_type": attr(data, "mimeType"),
+                                **paths,
+                            })
                             if scheme:
                                 authority = host + (f":{port}" if port else "")
                                 deep_link = f"{scheme}://{authority}{path}"
                                 if deep_link not in analysis.deep_links:
                                     analysis.deep_links.append(deep_link)
                                 component.setdefault("deep_links", []).append(deep_link)
+                        intent_filters.append({
+                            "index": filter_index,
+                            "actions": filter_actions,
+                            "categories": filter_categories,
+                            "data": filter_data,
+                        })
                     component["actions"] = sorted(actions)
                     component["categories"] = sorted(categories)
+                    component["intent_filters"] = intent_filters
                 if component not in analysis.exported_components:
                     analysis.exported_components.append(component)
 

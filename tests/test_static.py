@@ -6,6 +6,8 @@ from pathlib import Path
 
 from golem import static
 from golem.native import extract_native_libraries, parse_readelf
+from golem.ipc import IPCProbeRequest
+from golem.ipc_plan import build_static_ipc_probe_plan
 from golem.runner import CommandResult
 from golem.static import (
     APKAnalysis,
@@ -65,6 +67,91 @@ def test_manifest_inventory_preserves_component_security_context(tmp_path):
         if item["type"] == "activity-alias"
     )
     assert alias["target_activity"] == ".LinkActivity"
+    assert activity["canonical_component"] == "com.example.target.LinkActivity"
+    assert activity["intent_filters"][0]["actions"] == ["android.intent.action.VIEW"]
+
+
+def test_static_ipc_plan_is_bounded_unvalidated_and_keeps_filters_separate(tmp_path):
+    manifest = tmp_path / "AndroidManifest.xml"
+    manifest.write_text(
+        """<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.target">
+  <uses-sdk android:targetSdkVersion="35" />
+  <permission android:name="com.example.READ" android:protectionLevel="signature" />
+  <application>
+    <activity android:name=".Links" android:exported="true">
+      <intent-filter>
+        <action android:name="com.example.FIRST" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="first" android:host="open" android:path="/one" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="com.example.SECOND" />
+        <data android:scheme="second" android:host="open" android:path="/two" />
+      </intent-filter>
+    </activity>
+    <provider android:name=".Items" android:exported="true"
+        android:authorities="com.example.items;com.example.alt"
+        android:readPermission="com.example.READ" />
+  </application>
+</manifest>"""
+    )
+    analysis = APKAnalysis(apk_path="target.apk")
+    _parse_manifest(manifest, analysis)
+    plan = build_static_ipc_probe_plan(analysis)
+
+    assert plan["status"] == "unvalidated_static_candidates"
+    assert plan["truncated"] is False
+    assert all(item["status"] == "unvalidated" for item in plan["candidates"])
+    assert all(item["safety"]["automatic_execution"] is False for item in plan["candidates"])
+    activity = [
+        item for item in plan["candidates"]
+        if item["target"]["kind"] == "activity" and item["request"]["uri"]
+    ]
+    assert {(item["request"]["action"], item["request"]["uri"]) for item in activity} == {
+        ("com.example.FIRST", "first://open/one"),
+        ("com.example.SECOND", "second://open/two"),
+    }
+    assert all(
+        IPCProbeRequest.from_dict(item["request"])
+        for item in plan["candidates"]
+    )
+    providers = [item for item in plan["candidates"] if item["target"]["kind"] == "provider"]
+    assert {item["target"]["authority"] for item in providers} == {
+        "com.example.items",
+        "com.example.alt",
+    }
+    assert all(item["target"]["permission"] == "com.example.READ" for item in providers)
+    assert analysis.declared_permissions[0]["protection_level"] == "signature"
+
+
+def test_static_ipc_candidate_ids_ignore_workspace_path_and_deduplicate_splits():
+    component = {
+        "type": "receiver",
+        "name": ".Receiver",
+        "canonical_component": "com.example.target.Receiver",
+        "exported": "true",
+        "exported_basis": "explicit",
+        "enabled": "true",
+        "permission": None,
+        "permission_source": "none",
+        "manifest_path": "/workspace/a/AndroidManifest.xml",
+    }
+    first = APKAnalysis(
+        apk_path="a.apk",
+        package_name="com.example.target",
+        exported_components=[component, {**component, "manifest_path": "/workspace/a/split/AndroidManifest.xml"}],
+    )
+    second = APKAnalysis(
+        apk_path="b.apk",
+        package_name="com.example.target",
+        exported_components=[{**component, "manifest_path": "/different/root/AndroidManifest.xml"}],
+    )
+    first_plan = build_static_ipc_probe_plan(first)
+    second_plan = build_static_ipc_probe_plan(second)
+    assert len(first_plan["candidates"]) == 1
+    assert first_plan["candidates"][0]["id"] == second_plan["candidates"][0]["id"]
+    assert len(first_plan["candidates"][0]["source"]["manifest_paths"]) == 2
 
 
 def test_source_scan_redacts_secrets_and_locates_execution_sinks(tmp_path):
