@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -25,6 +26,7 @@ from golem.observe import Element, format_elements, parse_hierarchy
 from golem.runner import run
 
 log = logging.getLogger(__name__)
+_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
 
 
 class State(str, Enum):
@@ -182,11 +184,29 @@ class Session:
 
     def _require_active(self) -> None:
         if self._state != State.ACTIVE or self._d is None:
-            raise RuntimeError(f"session '{self.name}' is not active (state={self._state})")
+            raise GolemError(
+                "session_inactive",
+                f"session '{self.name}' is not active (state={self._state})",
+                hints=["Launch or reopen the session before using device operations."],
+            )
 
     def _require_serial(self) -> None:
         if not self._serial:
-            raise RuntimeError(f"session '{self.name}' has no device serial (not launched)")
+            raise GolemError(
+                "device_not_launched",
+                f"session '{self.name}' has no device serial (not launched)",
+                hints=["Launch the session first, or use golem_create with launch enabled."],
+            )
+
+    @staticmethod
+    def _validate_package(package: str) -> str:
+        if not isinstance(package, str) or not _PACKAGE_RE.fullmatch(package):
+            raise GolemError(
+                "invalid_package",
+                f"invalid Android package name: {package!r}",
+                hints=["Use a package ID such as com.example.application."],
+            )
+        return package
 
     async def _u2_reconnect(self) -> None:
         """Reconnect u2 if the connection dropped."""
@@ -257,6 +277,8 @@ class Session:
             raise _install_error(combined, command, result.returncode)
 
         package = bases[0].package_name if bases else artifacts[0].package_name
+        if package:
+            self._validate_package(package)
         installed_paths: list[str] = []
         if package:
             installed = await self.shell(f"pm path {package}")
@@ -279,6 +301,7 @@ class Session:
     async def app_start(self, package: str, activity: str | None = None) -> dict:
         """Launch an app. Returns screen_state after launch."""
         self._require_active()
+        package = self._validate_package(package)
         if activity:
             self._d.app_start(package, activity)
         else:
@@ -288,15 +311,18 @@ class Session:
 
     async def app_stop(self, package: str) -> None:
         self._require_active()
+        package = self._validate_package(package)
         self._d.app_stop(package)
 
     async def app_clear(self, package: str) -> None:
         self._require_active()
+        package = self._validate_package(package)
         self._d.app_clear(package)
 
     async def app_runtime_info(self, package: str) -> dict:
         """Return bounded runtime facts needed before dynamic experiments."""
         self._require_active()
+        package = self._validate_package(package)
         paths = await self.shell(f"pm path {package}", check=False)
         pid_text = await self.shell(f"pidof {package}", check=False)
         flags = await self.shell(f"dumpsys package {package} | grep -E 'versionName=|versionCode=|userId=|pkgFlags='", check=False)
@@ -331,12 +357,17 @@ class Session:
 
     async def app_list(self) -> list[str]:
         self._require_active()
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "pm", "list", "packages", "-3",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        result = await run(
+            ["adb", "-s", self._serial, "shell", "pm", "list", "packages", "-3"],
+            timeout=30,
+            error_code="adb_app_list_failed",
+            hints=["Run 'golem health' and verify the device is online."],
         )
-        out, _ = await proc.communicate()
-        return [line.replace("package:", "").strip() for line in out.decode().splitlines() if line.strip()]
+        return [
+            line.removeprefix("package:").strip()
+            for line in result.stdout.splitlines()
+            if line.strip()
+        ]
 
     # ── UI automation ──
 
@@ -527,6 +558,8 @@ class Session:
     async def logcat(self, *, package: str | None = None, lines: int = 500, clear: bool = False) -> dict:
         """Clear or dump a bounded logcat window, optionally limited to an app PID."""
         self._require_active()
+        if package:
+            package = self._validate_package(package)
         from golem.runner import run
         if clear:
             await run(["adb", "-s", self._serial, "logcat", "-c"], timeout=15)
@@ -572,23 +605,21 @@ class Session:
 
     async def push(self, local: str, remote: str) -> None:
         self._require_active()
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "push", local, remote,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        await run(
+            ["adb", "-s", self._serial, "push", local, remote],
+            timeout=120,
+            error_code="adb_push_failed",
+            hints=["Check the local path and device storage permissions."],
         )
-        _, err = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"adb push failed: {err.decode().strip()}")
 
     async def pull(self, remote: str, local: str) -> None:
         self._require_active()
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "pull", remote, local,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        await run(
+            ["adb", "-s", self._serial, "pull", remote, local],
+            timeout=120,
+            error_code="adb_pull_failed",
+            hints=["Check the remote path and local destination permissions."],
         )
-        _, err = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"adb pull failed: {err.decode().strip()}")
 
     # ── Waits ──
 

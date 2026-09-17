@@ -20,7 +20,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 40
+    assert len(tools) == len(by_name) == 43
 
     expected = {
         "golem_doctor",
@@ -44,4 +44,10 @@ def test_mcp_advertises_complete_agent_workflow():
     assert (
         by_name["golem_frida_load"].inputSchema["properties"]["spawn"]["default"]
         is True
+    )
+    assert (
+        by_name["golem_static_analyze"].inputSchema["properties"]["background"][
+            "default"
+        ]
+        is False
     )

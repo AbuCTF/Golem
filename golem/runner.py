@@ -81,6 +81,16 @@ async def run(
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             proc.communicate(), timeout=timeout
         )
+    except asyncio.CancelledError:
+        # Task cancellation must not orphan JADX, apktool, adb, or any other
+        # child that was started for the cancelled operation.
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=3)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+        raise
     except asyncio.TimeoutError as exc:
         proc.terminate()
         try:

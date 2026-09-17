@@ -11,6 +11,8 @@ PROFILES_DIR = GOLEM_HOME / "profiles"
 ARTIFACTS_DIR = GOLEM_HOME / "artifacts"
 SOCK_PATH = GOLEM_HOME / "golem.sock"
 PID_FILE = GOLEM_HOME / "golem.pid"
+DAEMON_HOST = os.environ.get("GOLEM_DAEMON_HOST", "127.0.0.1")
+DAEMON_PORT = int(os.environ.get("GOLEM_DAEMON_PORT", "48761"))
 
 
 def _default_android_home() -> Path:

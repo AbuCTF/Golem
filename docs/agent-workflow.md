@@ -129,3 +129,9 @@ configuration, and evidence. Failures return:
 Agents should follow the hints and retry the failed operation. They should not
 modify Golem during a target engagement unless the failure is itself a
 reproducible Golem defect.
+
+Long static and target operations may be started with `background: true`.
+Poll the returned job ID with `golem_job_status`, use `golem_job_list` to find
+recent work, and cancel with `golem_job_cancel` when the hypothesis changes.
+Cancellation propagates to the analyzer subprocess, so it does not leave a
+JADX or apktool process running after the job is stopped.

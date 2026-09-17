@@ -1,7 +1,8 @@
-"""Daemon — persistent JSON-RPC server over Unix socket.
+"""Daemon — persistent JSON-RPC server over a local socket or TCP loopback.
 
 Mirrors Hutch's daemon pattern: long-running process that owns the Pool,
-accepts JSON-RPC calls over ~/.golem/golem.sock.
+accepts JSON-RPC calls over ~/.golem/golem.sock on POSIX and a loopback TCP
+socket on Windows, where asyncio Unix sockets are unavailable.
 """
 
 from __future__ import annotations
@@ -33,24 +34,36 @@ class Daemon:
         self._pool = Pool()
         await self._pool.__aenter__()
 
-        sock_path = str(config.SOCK_PATH)
-        if os.path.exists(sock_path):
-            os.unlink(sock_path)
-
-        self._server = await asyncio.start_unix_server(
-            self._handle_client, path=sock_path,
-        )
-        os.chmod(sock_path, 0o600)
+        if os.name == "nt":
+            self._server = await asyncio.start_server(
+                self._handle_client,
+                host=config.DAEMON_HOST,
+                port=config.DAEMON_PORT,
+            )
+            endpoint = f"{config.DAEMON_HOST}:{config.DAEMON_PORT}"
+        else:
+            sock_path = str(config.SOCK_PATH)
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            self._server = await asyncio.start_unix_server(
+                self._handle_client, path=sock_path,
+            )
+            os.chmod(sock_path, 0o600)
+            endpoint = sock_path
 
         pid_file = config.PID_FILE
         pid_file.write_text(str(os.getpid()))
 
         self._running = True
-        log.info("daemon started on %s (pid=%d)", sock_path, os.getpid())
+        log.info("daemon started on %s (pid=%d)", endpoint, os.getpid())
 
         loop = asyncio.get_event_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.stop()))
+            try:
+                loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.stop()))
+            except (NotImplementedError, RuntimeError):
+                # Windows event loops do not implement Unix signal handlers.
+                break
 
         await self._server.serve_forever()
 
@@ -64,7 +77,7 @@ class Daemon:
             await self._pool.__aexit__(None, None, None)
         if config.PID_FILE.exists():
             config.PID_FILE.unlink()
-        if config.SOCK_PATH.exists():
+        if os.name != "nt" and config.SOCK_PATH.exists():
             config.SOCK_PATH.unlink()
         log.info("daemon stopped")
 

@@ -22,6 +22,9 @@ def create_mcp_server():
 
     server = Server("golem")
     _pool = None
+    from golem.jobs import JobManager
+
+    jobs = JobManager()
 
     async def _get_pool():
         nonlocal _pool
@@ -78,6 +81,7 @@ def create_mcp_server():
                         "output": {"type": "string", "description": "Optional analysis directory"},
                         "full": {"type": "boolean", "default": False, "description": "Embed every finding instead of returning a bounded summary and full report path"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                        "background": {"type": "boolean", "default": False, "description": "Return a job ID immediately for long analyses"},
                     },
                     "required": ["apks"],
                 },
@@ -100,6 +104,7 @@ def create_mcp_server():
                         "headless": {"type": "boolean", "default": True},
                         "full": {"type": "boolean", "default": False, "description": "Embed the complete target manifest instead of a bounded handoff"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                        "background": {"type": "boolean", "default": False, "description": "Return a job ID immediately for long preparation"},
                     },
                     "required": ["package"],
                 },
@@ -124,6 +129,32 @@ def create_mcp_server():
                         "status": {"type": "string"},
                     },
                     "required": ["session", "action"],
+                },
+            ),
+            Tool(
+                name="golem_job_status",
+                description="Read a long-running Golem job status, result, or structured failure without repeating the operation.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                },
+            ),
+            Tool(
+                name="golem_job_list",
+                description="List recent asynchronous jobs owned by this MCP process. Finished jobs remain available until the bounded history is full.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"include_finished": {"type": "boolean", "default": True}},
+                },
+            ),
+            Tool(
+                name="golem_job_cancel",
+                description="Cancel a queued or running job and terminate its subprocess children when applicable.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
                 },
             ),
             Tool(
@@ -528,50 +559,80 @@ def create_mcp_server():
 
             if name == "golem_static_analyze":
                 from golem.static import analyze_apks
-                result = await analyze_apks(arguments["apks"], output_dir=arguments.get("output"))
-                payload = (
-                    result.to_dict()
-                    if arguments.get("full", False)
-                    else result.agent_summary(limit=arguments.get("limit", 25))
-                )
+                async def analyze_operation():
+                    result = await analyze_apks(
+                        arguments["apks"], output_dir=arguments.get("output")
+                    )
+                    return (
+                        result.to_dict()
+                        if arguments.get("full", False)
+                        else result.agent_summary(limit=arguments.get("limit", 25))
+                    )
+
+                if arguments.get("background", False):
+                    job = jobs.start("static_analyze", analyze_operation)
+                    return [TextContent(type="text", text=json.dumps(job.to_dict(), indent=2, default=str))]
+                payload = await analyze_operation()
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 
             if name == "golem_target_prepare":
                 from golem.target import prepare_target
-                result = await prepare_target(
-                    arguments["package"],
-                    workspace=arguments.get("workspace"),
-                    arch=arguments.get("arch", "x86_64"),
-                    locales=arguments.get("locales", []),
-                    version_code=arguments.get("version_code"),
-                    run_static=arguments.get("run_static", True),
-                    include_extras=arguments.get("include_extras", True),
-                )
-                payload = (
-                    result.to_dict()
-                    if arguments.get("full", False)
-                    else result.agent_summary(limit=arguments.get("limit", 25))
-                )
-                session_name = arguments.get("session")
-                if session_name:
-                    pool = await _get_pool()
-                    known = {item["name"] for item in pool.list()}
-                    if session_name in known:
-                        session = await pool.get(session_name, launch=True)
-                    else:
-                        session = await pool.create(
-                            session_name,
-                            device_spec=arguments.get("device_spec", "avd"),
-                            headless=arguments.get("headless", True),
-                        )
-                    install = await session.app_install(result.acquisition.install_set)
-                    state = await session.app_start(result.package_name)
-                    payload["dynamic"] = {
-                        "session": session_name,
-                        "install": install,
-                        "screen_state": state,
-                    }
+                async def target_operation():
+                    result = await prepare_target(
+                        arguments["package"],
+                        workspace=arguments.get("workspace"),
+                        arch=arguments.get("arch", "x86_64"),
+                        locales=arguments.get("locales", []),
+                        version_code=arguments.get("version_code"),
+                        run_static=arguments.get("run_static", True),
+                        include_extras=arguments.get("include_extras", True),
+                    )
+                    payload = (
+                        result.to_dict()
+                        if arguments.get("full", False)
+                        else result.agent_summary(limit=arguments.get("limit", 25))
+                    )
+                    session_name = arguments.get("session")
+                    if session_name:
+                        pool = await _get_pool()
+                        known = {item["name"] for item in pool.list()}
+                        if session_name in known:
+                            session = await pool.get(session_name, launch=True)
+                        else:
+                            session = await pool.create(
+                                session_name,
+                                device_spec=arguments.get("device_spec", "avd"),
+                                headless=arguments.get("headless", True),
+                            )
+                        install = await session.app_install(result.acquisition.install_set)
+                        state = await session.app_start(result.package_name)
+                        payload["dynamic"] = {
+                            "session": session_name,
+                            "install": install,
+                            "screen_state": state,
+                        }
+                    return payload
+
+                if arguments.get("background", False):
+                    job = jobs.start("target_prepare", target_operation)
+                    return [TextContent(type="text", text=json.dumps(job.to_dict(), indent=2, default=str))]
+                payload = await target_operation()
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_job_status":
+                job = jobs.get(arguments["job_id"])
+                return [TextContent(type="text", text=json.dumps(job.to_dict(), indent=2, default=str))]
+
+            if name == "golem_job_list":
+                payload = [
+                    job.to_dict()
+                    for job in jobs.list(include_finished=arguments.get("include_finished", True))
+                ]
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_job_cancel":
+                job = await jobs.cancel(arguments["job_id"])
+                return [TextContent(type="text", text=json.dumps(job.to_dict(), indent=2, default=str))]
 
             if name == "golem_experiment":
                 from golem.experiments import ExperimentStore

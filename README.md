@@ -23,6 +23,9 @@ works on arch, debian/ubuntu, fedora, opensuse, void, alpine.
 
 flags: `--no-system`, `--no-sdk`, `--no-static`, `--verify`.
 
+The current release is [v0.7.1](https://github.com/AbuCTF/Golem/releases/tag/v0.7.1).
+See [CHANGELOG.md](CHANGELOG.md) for the release notes.
+
 The Python package and CLI also use host-native Android SDK paths on Linux,
 macOS, and Windows. `setup.sh` is the Linux bootstrap; on other hosts install
 the Android SDK/tooling normally and use `pip install -e '.[all,dev]'`.
@@ -233,8 +236,8 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Health monitoring** | Battery, memory, disk, u2 responsiveness, periodic checks |
 | **Multi-session** | Parallel observe/screenshot/action, SessionGroup, cross-account testing |
 | **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
-| **MCP server** | 40 acquisition, analysis, experiment, UI, runtime, Frida, proxy, health, and evidence tools over stdio; large reports default to bounded summaries |
-| **JSON-RPC daemon** | Unix socket server for persistent session management |
+| **MCP server** | 43 acquisition, analysis, experiment, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
+| **JSON-RPC daemon** | Local Unix socket server (loopback TCP fallback on Windows) for persistent session management |
 | **BBP bridge** | GolemHuntSession for bug-bounty harness integration |
 
 ### Frida scripts

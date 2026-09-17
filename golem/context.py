@@ -10,10 +10,11 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
 
+from golem.errors import GolemError
 from golem.observe import Element
+from golem.runner import run
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class ScreenSnapshot:
 @dataclass
 class ScreenDiff:
     """What changed between two screen observations."""
+
     timestamp: float
     activity_changed: bool
     old_activity: str
@@ -48,7 +50,9 @@ class ScreenDiff:
         if self.activity_changed:
             parts.append(f"activity: {self.old_activity} → {self.new_activity}")
         if self.added_texts:
-            parts.append(f"+{len(self.added_texts)} elements: {', '.join(list(self.added_texts)[:5])}")
+            parts.append(
+                f"+{len(self.added_texts)} elements: {', '.join(list(self.added_texts)[:5])}"
+            )
         if self.removed_texts:
             parts.append(f"-{len(self.removed_texts)} elements")
         if self.element_count_delta:
@@ -63,8 +67,13 @@ class ContextTracker:
         self._history: deque[ScreenSnapshot] = deque(maxlen=max_history)
         self._action_log: deque[dict] = deque(maxlen=200)
 
-    def record_screen(self, activity: str, package: str,
-                      elements: list[Element], orientation: str = "natural") -> ScreenDiff | None:
+    def record_screen(
+        self,
+        activity: str,
+        package: str,
+        elements: list[Element],
+        orientation: str = "natural",
+    ) -> ScreenDiff | None:
         """Record a screen state and return diff from previous."""
         snapshot = ScreenSnapshot(
             timestamp=time.time(),
@@ -86,7 +95,9 @@ class ContextTracker:
                 activity_changed=prev.activity != snapshot.activity,
                 old_activity=prev.activity,
                 new_activity=snapshot.activity,
-                added_elements=[e for e in elements if e.text and e.text not in old_texts],
+                added_elements=[
+                    e for e in elements if e.text and e.text not in old_texts
+                ],
                 removed_texts=old_texts - new_texts,
                 added_texts=new_texts - old_texts,
                 element_count_delta=snapshot.element_count - prev.element_count,
@@ -97,11 +108,13 @@ class ContextTracker:
 
     def record_action(self, action: str, **details) -> None:
         """Log an action taken (tap, type, swipe, etc)."""
-        self._action_log.append({
-            "timestamp": time.time(),
-            "action": action,
-            **details,
-        })
+        self._action_log.append(
+            {
+                "timestamp": time.time(),
+                "action": action,
+                **details,
+            }
+        )
 
     @property
     def current(self) -> ScreenSnapshot | None:
@@ -122,7 +135,9 @@ class ContextTracker:
         history = []
         prev_present = False
         for snap in self._history:
-            present = any(text.lower() in e.text.lower() for e in snap.elements if e.text)
+            present = any(
+                text.lower() in e.text.lower() for e in snap.elements if e.text
+            )
             if present != prev_present:
                 history.append((snap.timestamp, present))
                 prev_present = present
@@ -165,25 +180,28 @@ class HealthMonitor:
         )
 
         # Device online?
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "get-state",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await proc.communicate()
-        status.device_online = out.strip() == b"device"
+        try:
+            result = await run(
+                ["adb", "-s", self._serial, "get-state"],
+                check=False,
+                timeout=10,
+            )
+        except GolemError as exc:
+            log.debug("health check could not reach adb: %s", exc.code)
+            self._history.append(status)
+            return status
+        status.device_online = result.stdout.strip() == "device"
         if not status.device_online:
             self._history.append(status)
             return status
 
         # Battery
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "dumpsys", "battery",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        battery = await run(
+            ["adb", "-s", self._serial, "shell", "dumpsys", "battery"],
+            check=False,
+            timeout=15,
         )
-        out, _ = await proc.communicate()
-        for line in out.decode().splitlines():
+        for line in battery.stdout.splitlines():
             if "level:" in line:
                 try:
                     status.battery_level = int(line.split(":")[1].strip())
@@ -191,13 +209,12 @@ class HealthMonitor:
                     pass
 
         # Memory
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "cat", "/proc/meminfo",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        memory = await run(
+            ["adb", "-s", self._serial, "shell", "cat", "/proc/meminfo"],
+            check=False,
+            timeout=15,
         )
-        out, _ = await proc.communicate()
-        for line in out.decode().splitlines():
+        for line in memory.stdout.splitlines():
             if line.startswith("MemAvailable:"):
                 try:
                     status.memory_free_mb = int(line.split()[1]) // 1024
@@ -205,13 +222,12 @@ class HealthMonitor:
                     pass
 
         # Disk
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "df", "/data",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        disk = await run(
+            ["adb", "-s", self._serial, "shell", "df", "/data"],
+            check=False,
+            timeout=15,
         )
-        out, _ = await proc.communicate()
-        lines = out.decode().splitlines()
+        lines = disk.stdout.splitlines()
         if len(lines) >= 2:
             parts = lines[1].split()
             if len(parts) >= 4:
@@ -221,34 +237,35 @@ class HealthMonitor:
                     pass
 
         # Uptime
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell", "cat", "/proc/uptime",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        uptime = await run(
+            ["adb", "-s", self._serial, "shell", "cat", "/proc/uptime"],
+            check=False,
+            timeout=15,
         )
-        out, _ = await proc.communicate()
         try:
-            status.uptime_seconds = float(out.decode().split()[0])
+            status.uptime_seconds = float(uptime.stdout.split()[0])
         except (ValueError, IndexError):
             pass
 
         # Screen on
-        proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", self._serial, "shell",
-            "dumpsys", "display", "|", "grep", "mScreenState",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        display = await run(
+            ["adb", "-s", self._serial, "shell", "dumpsys", "display"],
+            check=False,
+            timeout=15,
         )
-        out, _ = await proc.communicate()
-        status.screen_on = "ON" in out.decode()
+        display_text = display.stdout
+        status.screen_on = (
+            "mScreenState=ON" in display_text or "state=ON" in display_text
+        )
 
         # u2 responsive
         try:
             import uiautomator2 as u2
+
             d = u2.connect(self._serial)
-            d.info
+            _ = d.info
             status.u2_responsive = True
-        except Exception:
+        except Exception:  # noqa: BLE001 - uiautomator2 has backend-specific failures
             status.u2_responsive = False
 
         self._history.append(status)
@@ -256,11 +273,12 @@ class HealthMonitor:
 
     async def start_periodic(self, interval: float = 30) -> None:
         """Start periodic health checks in the background."""
+
         async def _loop():
             while True:
                 try:
                     await self.check()
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - periodic checks must continue
                     log.debug("health check error: %s", e)
                 await asyncio.sleep(interval)
 
@@ -268,9 +286,14 @@ class HealthMonitor:
         log.info("health monitor started (interval=%ds)", interval)
 
     async def stop_periodic(self) -> None:
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        task = self._task
+        self._task = None
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     @property
     def latest(self) -> HealthStatus | None:
