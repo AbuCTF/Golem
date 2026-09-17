@@ -22,6 +22,7 @@ from golem.device import Device
 from golem.errors import CommandError, GolemError
 from golem.evidence import EvidenceStore
 from golem.experiments import ExperimentStore
+from golem.research import ResearchGraph
 from golem.observe import Element, format_elements, parse_hierarchy
 from golem.runner import run
 
@@ -65,6 +66,7 @@ class Session:
         self._health: HealthMonitor | None = None
         self._frida = None
         self._experiments: ExperimentStore | None = None
+        self._research: ResearchGraph | None = None
         self.tolerance_ms = self.DEFAULT_TOLERANCE_MS
 
     @property
@@ -94,6 +96,16 @@ class Session:
         if self._experiments is None:
             self._experiments = ExperimentStore(self.name)
         return self._experiments
+
+    @property
+    def research(self) -> ResearchGraph:
+        if self._research is None:
+            self._research = ResearchGraph(
+                self.name,
+                evidence_store=self.evidence,
+                experiment_store=self.experiments,
+            )
+        return self._research
 
     async def health_check(self) -> dict:
         """Run a device health check and return the status as a dict."""

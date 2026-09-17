@@ -80,6 +80,44 @@ available evidence cannot distinguish outcomes, and `blocked` when an external
 condition prevents the experiment. This preserves negative results and stops
 future agents from repeating the same work.
 
+## Promote evidence, not scanner output
+
+The persistent research graph gives humans, MCP clients, and Python harnesses
+one vocabulary for artifacts, entry points, observations, hypotheses,
+experiments, primitives, impacts, findings, and remediations. Add a static or
+runtime lead as a hypothesis:
+
+```bash
+hypothesis=$(golem research target-session add hypothesis \
+  "untrusted WebView content may reach native storage" \
+  --description "static correlation; runtime reachability is not established")
+```
+
+After a Golem experiment has a `proven` outcome and its evidence IDs exist,
+promote the hypothesis to a primitive by explicitly asserting all four gates:
+
+```bash
+primitive=$(golem research target-session validate "$hypothesis" \
+  --experiment "$experiment" \
+  --evidence frida_0001 \
+  --reachable --attacker-controlled --boundary-crossing --reproducible)
+```
+
+A finding requires a concrete impact, impact evidence, validated parent
+primitives, and `--scope in_scope`. `unknown` and `out_of_scope` are rejected:
+
+```bash
+golem research target-session finding \
+  "untrusted content changes authenticated account state" "$primitive" \
+  --impact "a remote attacker changes a harmless test preference" \
+  --scope in_scope --evidence traffic_0002
+```
+
+This gate does not decide severity or replace program review. It prevents an
+agent or human from silently turning correlation, a dangerous API, or an
+out-of-scope postcondition into a validated finding. Use `golem research
+target-session summary --json` for a bounded handoff between workers.
+
 ## Dynamic sequence
 
 1. Install the complete split set and verify it with `pm path`.
@@ -125,6 +163,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_static_analyze`
 - `golem_target_prepare`
 - `golem_experiment`
+- `golem_research_graph`
 
 Static and target tools return bounded summaries by default, including counts,
 top candidates, and absolute paths to the complete JSON artifacts. Set `full`

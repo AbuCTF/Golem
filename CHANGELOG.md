@@ -11,6 +11,8 @@
 - Added hybrid WebView origin, navigation, message-channel, native-dispatch, embedded-content, and cross-database SQLite signals.
 - Added parent attack-chain hypotheses with explicit validation requirements instead of promoting global correlations as findings.
 - Expanded `webview_dump` runtime coverage for origin policies, message ports, and redacted SQLite operation evidence.
+- Added a persistent typed research graph shared by the CLI, Python sessions, and MCP.
+- Guarded primitive and finding promotion with proven experiments, existing evidence, explicit exploitability assertions, concrete impact, and confirmed scope.
 
 ## v0.7.1
 

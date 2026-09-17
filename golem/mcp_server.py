@@ -132,6 +132,46 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_research_graph",
+                description="Build a persistent typed attack graph. Hypotheses cannot become primitives without proven experiments, evidence, and explicit reachability, attacker-control, boundary-crossing, and reproducibility assertions. Findings additionally require confirmed in-scope impact evidence.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "summary", "add", "link", "validate", "finding"],
+                        },
+                        "kind": {"type": "string"},
+                        "status": {"type": "string"},
+                        "title": {"type": "string"},
+                        "description": {"type": "string"},
+                        "id": {"type": "string", "description": "Hypothesis ID for validate"},
+                        "source": {"type": "string"},
+                        "target": {"type": "string"},
+                        "relation": {"type": "string"},
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                        "experiment_ids": {"type": "array", "items": {"type": "string"}},
+                        "primitive_ids": {"type": "array", "items": {"type": "string"}},
+                        "assertions": {
+                            "type": "object",
+                            "properties": {
+                                "reachable": {"type": "boolean"},
+                                "attacker_controlled": {"type": "boolean"},
+                                "boundary_crossing": {"type": "boolean"},
+                                "reproducible": {"type": "boolean"},
+                            },
+                        },
+                        "impact": {"type": "string"},
+                        "scope": {
+                            "type": "string",
+                            "enum": ["unknown", "in_scope", "out_of_scope"],
+                        },
+                    },
+                    "required": ["session", "action"],
+                },
+            ),
+            Tool(
                 name="golem_job_status",
                 description="Read a long-running Golem job status, result, or structured failure without repeating the operation.",
                 inputSchema={
@@ -669,6 +709,65 @@ def create_mcp_server():
                     raise GolemError(
                         "experiment_action_invalid",
                         f"unknown experiment action: {action}",
+                    )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_research_graph":
+                from golem.evidence import EvidenceStore
+                from golem.experiments import ExperimentStore
+                from golem.research import ResearchGraph
+
+                session_name = arguments["session"]
+                graph = ResearchGraph(
+                    session_name,
+                    evidence_store=EvidenceStore(session_name),
+                    experiment_store=ExperimentStore(session_name),
+                )
+                action = arguments["action"]
+                if action == "list":
+                    payload = [
+                        item.to_dict()
+                        for item in graph.nodes(
+                            kind=arguments.get("kind"), status=arguments.get("status")
+                        )
+                    ]
+                elif action == "summary":
+                    payload = graph.summary()
+                elif action == "add":
+                    payload = graph.add_node(
+                        arguments.get("kind", ""),
+                        arguments.get("title", ""),
+                        description=arguments.get("description", ""),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                    ).to_dict()
+                elif action == "link":
+                    payload = graph.link(
+                        arguments.get("source", ""),
+                        arguments.get("relation", ""),
+                        arguments.get("target", ""),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                    ).to_dict()
+                elif action == "validate":
+                    payload = graph.validate_primitive(
+                        arguments.get("id", ""),
+                        assertions=arguments.get("assertions", {}),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                        experiment_ids=arguments.get("experiment_ids", []),
+                        title=arguments.get("title"),
+                    ).to_dict()
+                elif action == "finding":
+                    payload = graph.create_finding(
+                        arguments.get("title", ""),
+                        arguments.get("primitive_ids", []),
+                        impact=arguments.get("impact", ""),
+                        scope=arguments.get("scope", "unknown"),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                    ).to_dict()
+                else:
+                    from golem.errors import GolemError
+                    raise GolemError(
+                        "research_action_invalid",
+                        f"unknown research graph action: {action}",
                     )
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 

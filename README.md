@@ -98,6 +98,8 @@ golem doctor --profile dynamic --json
 golem pull com.example.app --arch x86_64
 golem target com.example.app --session test-phone --headed
 golem experiment test-phone start "exported service" "an untrusted caller can write a private marker"
+golem research test-phone add hypothesis "untrusted input may cross the app boundary"
+golem research test-phone summary --json
 golem close test-phone
 golem destroy test-phone
 
@@ -166,6 +168,9 @@ async with Pool() as pool:
     # evidence collection
     eid = await s.capture_screenshot_evidence("login bypass")
     items = s.evidence.list()
+
+    # typed research graph backed by the session's evidence and experiments
+    candidates = s.research.nodes(kind="hypothesis", status="unvalidated")
 
     # health monitoring
     status = await s.health_check()

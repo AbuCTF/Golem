@@ -69,6 +69,7 @@ analysis:
   health          show device health status
   evidence        manage evidence items
   experiment      record hypotheses, actions, observations, and conclusions
+  research        build an evidence-backed attack and finding graph
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -280,6 +281,48 @@ def main():
     p_exp_finish.add_argument("conclusion")
     p_exp_finish.add_argument("--json", action="store_true")
 
+    # research graph
+    p = sub.add_parser("research")
+    p.add_argument("name", help="session name used for evidence and experiment references")
+    p_research = p.add_subparsers(dest="research_cmd", required=True)
+    p_research_list = p_research.add_parser("list")
+    p_research_list.add_argument("--kind")
+    p_research_list.add_argument("--status")
+    p_research_list.add_argument("--json", action="store_true")
+    p_research_add = p_research.add_parser("add")
+    p_research_add.add_argument("kind")
+    p_research_add.add_argument("title")
+    p_research_add.add_argument("--description", default="")
+    p_research_add.add_argument("--evidence", action="append", default=[])
+    p_research_add.add_argument("--json", action="store_true")
+    p_research_link = p_research.add_parser("link")
+    p_research_link.add_argument("source")
+    p_research_link.add_argument("relation")
+    p_research_link.add_argument("target")
+    p_research_link.add_argument("--evidence", action="append", default=[])
+    p_research_link.add_argument("--json", action="store_true")
+    p_research_validate = p_research.add_parser("validate")
+    p_research_validate.add_argument("hypothesis")
+    p_research_validate.add_argument("--title")
+    p_research_validate.add_argument("--evidence", action="append", required=True)
+    p_research_validate.add_argument("--experiment", action="append", required=True)
+    p_research_validate.add_argument("--reachable", action="store_true", required=True)
+    p_research_validate.add_argument("--attacker-controlled", action="store_true", required=True)
+    p_research_validate.add_argument("--boundary-crossing", action="store_true", required=True)
+    p_research_validate.add_argument("--reproducible", action="store_true", required=True)
+    p_research_validate.add_argument("--json", action="store_true")
+    p_research_finding = p_research.add_parser("finding")
+    p_research_finding.add_argument("title")
+    p_research_finding.add_argument("primitives", nargs="+")
+    p_research_finding.add_argument("--impact", required=True)
+    p_research_finding.add_argument(
+        "--scope", choices=["unknown", "in_scope", "out_of_scope"], default="unknown"
+    )
+    p_research_finding.add_argument("--evidence", action="append", required=True)
+    p_research_finding.add_argument("--json", action="store_true")
+    p_research_summary = p_research.add_parser("summary")
+    p_research_summary.add_argument("--json", action="store_true")
+
     # persona
     p = sub.add_parser("persona")
     p.add_argument("seed", help="seed string for consistent identity")
@@ -454,6 +497,72 @@ async def _run(args):
         elif args.experiment_cmd == "finish":
             experiment = store.finish(args.id, args.outcome, args.conclusion)
             print(json.dumps(experiment.to_dict(), indent=2) if args.json else f"{args.id}: {args.outcome}")
+        return
+
+    if args.command == "research":
+        from golem.evidence import EvidenceStore
+        from golem.experiments import ExperimentStore
+        from golem.research import ResearchGraph
+
+        graph = ResearchGraph(
+            args.name,
+            evidence_store=EvidenceStore(args.name),
+            experiment_store=ExperimentStore(args.name),
+        )
+        if args.research_cmd == "list":
+            nodes = graph.nodes(kind=args.kind, status=args.status)
+            if args.json:
+                print(json.dumps([item.to_dict() for item in nodes], indent=2))
+            elif not nodes:
+                print("no research nodes")
+            else:
+                for item in nodes:
+                    print(f"{item.id}  {item.kind:12s}  {item.status:12s}  {item.title}")
+        elif args.research_cmd == "add":
+            node = graph.add_node(
+                args.kind,
+                args.title,
+                description=args.description,
+                evidence_ids=args.evidence,
+            )
+            print(json.dumps(node.to_dict(), indent=2) if args.json else node.id)
+        elif args.research_cmd == "link":
+            edge = graph.link(
+                args.source,
+                args.relation,
+                args.target,
+                evidence_ids=args.evidence,
+            )
+            print(json.dumps(edge.to_dict(), indent=2) if args.json else edge.id)
+        elif args.research_cmd == "validate":
+            primitive = graph.validate_primitive(
+                args.hypothesis,
+                assertions={
+                    "reachable": args.reachable,
+                    "attacker_controlled": args.attacker_controlled,
+                    "boundary_crossing": args.boundary_crossing,
+                    "reproducible": args.reproducible,
+                },
+                evidence_ids=args.evidence,
+                experiment_ids=args.experiment,
+                title=args.title,
+            )
+            print(json.dumps(primitive.to_dict(), indent=2) if args.json else primitive.id)
+        elif args.research_cmd == "finding":
+            finding = graph.create_finding(
+                args.title,
+                args.primitives,
+                impact=args.impact,
+                scope=args.scope,
+                evidence_ids=args.evidence,
+            )
+            print(json.dumps(finding.to_dict(), indent=2) if args.json else finding.id)
+        elif args.research_cmd == "summary":
+            summary = graph.summary()
+            print(json.dumps(summary, indent=2) if args.json else (
+                f"{sum(summary['counts'].values())} nodes, {summary['edges']} edges, "
+                f"{summary['counts']['finding']} validated findings"
+            ))
         return
 
     if args.command == "pull":
