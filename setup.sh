@@ -64,28 +64,29 @@ install_system_deps() {
     case "$DISTRO" in
         arch)
             pkg_install base-devel python python-pip unzip wget curl \
-                jdk17-openjdk android-tools openssl ;;
+                jdk17-openjdk android-tools openssl binutils ;;
         debian)
             pkg_install build-essential python3 python3-pip python3-venv \
                 unzip wget curl openjdk-17-jdk-headless adb openssl \
+                binutils \
                 libgl1 libc6 libstdc++6 libpulse0 libxkbfile1 \
                 libxcomposite1 libxcursor1 libxi6 libxtst6 libxrandr2 \
                 libnss3 libgoogle-perftools4 ;;
         fedora)
             pkg_install gcc python3 python3-pip python3-devel \
                 unzip wget curl java-17-openjdk-headless android-tools \
-                openssl mesa-libGL ;;
+                openssl mesa-libGL binutils ;;
         suse)
             pkg_install python3 python3-pip python3-devel \
-                unzip wget curl java-17-openjdk-headless openssl ;;
+                unzip wget curl java-17-openjdk-headless openssl binutils ;;
         void)
             pkg_install python3 python3-pip unzip wget curl \
-                openjdk17-jre android-tools openssl ;;
+                openjdk17-jre android-tools openssl binutils ;;
         alpine)
             pkg_install python3 py3-pip unzip wget curl openjdk17-jre \
-                openssl musl-dev gcc ;;
+                openssl musl-dev gcc binutils ;;
         *)
-            warn "install manually: python3 pip java-17 adb unzip wget curl openssl"
+            warn "install manually: python3 pip java-17 adb unzip wget curl openssl binutils"
             return 0 ;;
     esac
     ok "system deps"
@@ -227,6 +228,10 @@ install_static_tools() {
     fi
 
     python3 -c "import apkid" 2>/dev/null || pip_install apkid 2>&1 | tail -1 || true
+
+    if ! command -v llvm-readelf &>/dev/null && ! command -v readelf &>/dev/null && ! command -v greadelf &>/dev/null; then
+        missing+=("llvm-readelf/readelf")
+    fi
 
     if [ ${#missing[@]} -gt 0 ]; then
         warn "install manually: ${missing[*]}"

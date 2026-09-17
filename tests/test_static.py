@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import zipfile
 from pathlib import Path
 
 from golem import static
+from golem.native import extract_native_libraries, parse_readelf
 from golem.runner import CommandResult
-from golem.static import APKAnalysis, _parse_manifest, _scan_sources
+from golem.static import APKAnalysis, _analyze_native_libs, _parse_manifest, _scan_sources
 
 
 def test_manifest_inventory_preserves_component_security_context(tmp_path):
@@ -174,3 +176,66 @@ def test_agent_summary_is_bounded_and_points_to_full_report():
     assert len(summary["top_review_signals"]) == 2
     assert summary["counts"]["review_signals"] == 7
     assert summary["truncated"]["review_signals"] is True
+
+
+def test_native_extraction_deduplicates_archive_entries(tmp_path):
+    first = tmp_path / "base.apk"
+    second = tmp_path / "split.apk"
+    for apk in (first, second):
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("lib/x86_64/libtarget.so", b"\x7fELFsame")
+
+    libraries = extract_native_libraries([first, second], tmp_path / "analysis")
+
+    assert len(libraries) == 1
+    assert libraries[0]["abi"] == "x86_64"
+    assert len(libraries[0]["sources"]) == 2
+    assert Path(libraries[0]["path"]).read_bytes() == b"\x7fELFsame"
+
+
+def test_readelf_parser_prioritizes_unsafe_jni_library():
+    output = """
+  Class:                             ELF64
+  Type:                              DYN (Shared object file)
+  Machine:                           Advanced Micro Devices X86-64
+  GNU_STACK      0x000000 0x000000 0x000000 0x00000 0x00000 RWE 0x10
+  GNU_RELRO      0x002000 0x002000 0x002000 0x00100 0x00100 R   0x1
+ 0x000000000000001e (FLAGS)              BIND_NOW
+Symbol table '.dynsym' contains 4 entries:
+   1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND strcpy
+   2: 0000000000000550    50 FUNC    GLOBAL DEFAULT   12 Java_com_example_Target_copy
+   3: 0000000000000590    12 FUNC    GLOBAL DEFAULT   12 JNI_OnLoad
+"""
+
+    parsed = parse_readelf(output)
+
+    assert parsed["dangerous_imports"] == ["strcpy"]
+    assert parsed["nx_stack"] is False
+    assert parsed["relro"] == "full"
+    assert parsed["stack_canary"] is False
+    assert parsed["jni_exports"] == ["JNI_OnLoad", "Java_com_example_Target_copy"]
+
+
+def test_native_review_groups_equivalent_abi_variants(tmp_path, monkeypatch):
+    async def fake_analysis(apks, output_dir):
+        common = {
+            "name": "libtarget.so",
+            "dangerous_imports": ["strcpy"],
+            "jni_exports": ["Java_com_example_Target_copy"],
+            "nx_stack": False,
+            "stack_canary": False,
+        }
+        return [
+            {**common, "abi": "arm64-v8a", "sha256": "a" * 64, "path": "/tmp/arm.so"},
+            {**common, "abi": "x86_64", "sha256": "b" * 64, "path": "/tmp/x86.so"},
+        ], {"name": "native-analysis", "status": "ok"}
+
+    monkeypatch.setattr("golem.native.analyze_native_libraries", fake_analysis)
+    analysis = APKAnalysis(apk_path="target.apk")
+
+    asyncio.run(_analyze_native_libs([tmp_path / "target.apk"], tmp_path, analysis))
+
+    assert len(analysis.native_analysis) == 2
+    assert sum(s["signal"] == "unsafe native memory APIs" for s in analysis.review_signals) == 1
+    assert sum(s["signal"] == "executable native stack" for s in analysis.review_signals) == 1
+    assert "arm64-v8a, x86_64" in analysis.review_signals[0]["guidance"]

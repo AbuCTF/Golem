@@ -45,6 +45,7 @@ class APKAnalysis:
     secrets: list[dict] = field(default_factory=list)
     webview_bridges: list[str] = field(default_factory=list)
     native_libs: list[str] = field(default_factory=list)
+    native_analysis: list[dict] = field(default_factory=list)
     sdk_packages: list[str] = field(default_factory=list)
     application_flags: dict = field(default_factory=dict)
     review_signals: list[dict] = field(default_factory=list)
@@ -100,6 +101,10 @@ class APKAnalysis:
                 "secret_locations": len(self.secrets),
                 "webview_bridges": len(self.webview_bridges),
                 "native_libraries": len(self.native_libs),
+                "native_risk_candidates": sum(
+                    bool(item.get("dangerous_imports")) or item.get("nx_stack") is False
+                    for item in self.native_analysis
+                ),
                 "review_signals": len(self.review_signals),
                 "source_files_scanned": self.source_files_scanned,
                 "first_party_review_signals": sum(
@@ -187,7 +192,7 @@ async def analyze_apks(
     if analysis.source_dir or analysis.resources_dir:
         await _scan_sources(out, analysis)
 
-    _inventory_native_libs(apks, analysis)
+    await _analyze_native_libs(apks, out, analysis)
 
     # Merge the base and dynamic/config split manifests. Every exported entry
     # retains its source manifest so agents can reproduce the exact surface.
@@ -405,6 +410,13 @@ _REVIEW_PATTERNS = [
     ("code-loading", "InMemoryDexClassLoader", r"\bInMemoryDexClassLoader\b", "high", "Trace the bytes supplied to the in-memory loader."),
     ("native-loading", "System.load", r"(?:\bSystem\.load\s*\(|Ljava/lang/System;->load\()", "high", "Check whether the absolute library path can be influenced."),
     ("native-loading", "System.loadLibrary", r"(?:\bSystem\.loadLibrary\s*\(|Ljava/lang/System;->loadLibrary\()", "medium", "Map JNI entry points and untrusted native inputs."),
+    (
+        "native-boundary",
+        "native method declaration",
+        r"(?:\bnative\s+[\w<>,?\[\]. ]+\s+\w+\s*\(|\bRegisterNatives\b)",
+        "medium",
+        "Map Java callers and attacker-controlled arguments reaching this native boundary.",
+    ),
     ("command-execution", "Runtime.exec", r"(?:Runtime\.getRuntime\s*\(\)\.exec\s*\(|Ljava/lang/Runtime;->exec\()", "high", "Trace every argument to the process boundary."),
     ("command-execution", "ProcessBuilder", r"(?:\bProcessBuilder\s*\(|Ljava/lang/ProcessBuilder;-><init>\()", "high", "Trace command and environment construction."),
     ("archive", "ZipInputStream", r"\b(?:ZipInputStream|ZipFile)\b", "medium", "Verify canonical-path containment for extracted entries."),
@@ -880,26 +892,61 @@ def _parse_manifest(manifest_path: Path, analysis: APKAnalysis) -> None:
                 if component not in analysis.exported_components:
                     analysis.exported_components.append(component)
 
-    # Native libs
-    lib_dir = manifest_path.parent / "lib"
-    if lib_dir.exists():
-        for so in lib_dir.rglob("*.so"):
-            analysis.native_libs.append(str(so.relative_to(manifest_path.parent)))
+async def _analyze_native_libs(apks: list[Path], out: Path, analysis: APKAnalysis) -> None:
+    from golem.native import analyze_native_libraries
 
+    libraries, stage = await analyze_native_libraries(apks, out)
+    analysis.native_analysis = libraries
+    analysis.native_libs = [
+        f"{item['abi']}/{item['name']}@{item['sha256'][:12]}" for item in libraries
+    ]
+    analysis.stages.append(stage)
+    unsafe_groups: dict[tuple, list[dict]] = {}
+    executable_stack_groups: dict[tuple, list[dict]] = {}
+    for item in libraries:
+        dangerous = tuple(item.get("dangerous_imports", []))
+        identity = (item["name"], tuple(item.get("jni_exports", [])))
+        if dangerous:
+            unsafe_groups.setdefault((*identity, dangerous), []).append(item)
+        if item.get("nx_stack") is False:
+            executable_stack_groups.setdefault(identity, []).append(item)
 
-def _inventory_native_libs(apks: list[Path], analysis: APKAnalysis) -> None:
-    import zipfile
-
-    observed = set(analysis.native_libs)
-    for apk in apks:
-        try:
-            with zipfile.ZipFile(apk) as archive:
-                for name in archive.namelist():
-                    if name.startswith("lib/") and name.endswith(".so"):
-                        observed.add(f"{apk.name}:{name}")
-        except (OSError, zipfile.BadZipFile):
-            continue
-    analysis.native_libs = sorted(observed)
+    for (_, _, dangerous), variants in unsafe_groups.items():
+        abis = ", ".join(item["abi"] for item in variants)
+        mitigations = []
+        if any(item.get("stack_canary") is False for item in variants):
+            mitigations.append("at least one variant has no stack-canary import")
+        if any(item.get("nx_stack") is False for item in variants):
+            mitigations.append("at least one variant has an executable stack")
+        qualifier = f"; {', '.join(mitigations)}" if mitigations else ""
+        analysis.review_signals.append({
+            "category": "native-memory",
+            "signal": "unsafe native memory APIs",
+            "priority": "high",
+            "origin": "first-party",
+            "file": variants[0]["path"],
+            "line": 0,
+            "guidance": (
+                f"ABI variants {abis} import {', '.join(dangerous)}{qualifier}. "
+                "Disassemble each call site and trace attacker-controlled lengths before "
+                "treating this as a vulnerability."
+            ),
+        })
+    for _, variants in executable_stack_groups.items():
+        abis = ", ".join(item["abi"] for item in variants)
+        analysis.review_signals.append({
+            "category": "native-hardening",
+            "signal": "executable native stack",
+            "priority": "high",
+            "origin": "first-party",
+            "file": variants[0]["path"],
+            "line": 0,
+            "guidance": (
+                f"ABI variants {abis} request an executable stack. Confirm whether it is "
+                "required and combine it with reachable memory-corruption evidence."
+            ),
+        })
+    _sort_review_signals(analysis)
 
 
 def _write_review_guide(path: Path, analysis: APKAnalysis) -> None:
@@ -936,6 +983,22 @@ def _write_review_guide(path: Path, analysis: APKAnalysis) -> None:
             )
     else:
         lines.append("- No first-party pattern matches were found.")
+
+    lines.extend(["", "## Native libraries", ""])
+    if analysis.native_analysis:
+        for item in analysis.native_analysis:
+            protections = (
+                f"NX stack={item.get('nx_stack')}, RELRO={item.get('relro')}, "
+                f"canary={item.get('stack_canary')}"
+            )
+            calls = ", ".join(item.get("dangerous_imports", [])) or "none detected"
+            jni = ", ".join(item.get("jni_exports", [])[:5]) or "none exported"
+            lines.append(
+                f"- `{item['abi']}/{item['name']}`: {protections}; unsafe imports: "
+                f"{calls}; JNI: {jni}. Evidence: `{item['path']}`"
+            )
+    else:
+        lines.append("- No packaged native libraries were found.")
 
     dependencies = [
         item for item in analysis.review_signals

@@ -31,9 +31,12 @@ targets/com.example.app/
 
 `acquisition.json` records package/version metadata, split identities, native
 ABIs, sizes, and SHA-256 digests. `analysis.json` contains the manifest plus
-JADX Java and apktool Smali surfaces. `review.md` is a short queue of source
-locations that need human or agent validation. Pattern matches are never
-vulnerability findings by themselves.
+JADX Java and apktool Smali surfaces. Packaged ELF libraries are extracted once
+per ABI and digest under `static/<version>/native/`. Their report entries include
+stack executability, RELRO, canary and fortified-import evidence, unsafe memory
+imports, and exported JNI symbols. `review.md` is a short queue of source
+locations and native boundaries that need human or agent validation. Pattern
+matches and missing mitigations are never vulnerability findings by themselves.
 
 ## Select the correct ABI
 
@@ -76,6 +79,12 @@ future agents from repeating the same work.
 6. Test one variable at a time and record the before-state and after-state.
 7. Reset app or emulator state before testing reproducibility.
 8. Promote a candidate only when attacker control, reachability, boundary crossing, and impact are all demonstrated.
+
+For native candidates, start from `native_analysis` in `analysis.json`. Follow
+the exported JNI method back to its Java declaration and callers, disassemble
+each flagged import call site, and prove that an attacker controls the relevant
+buffer or length. A dangerous import or missing mitigation alone is not a
+reportable issue.
 
 The session bootstrap disables animation only. It deliberately keeps Google
 Play Services, the Play Store, attestation, billing, push, and vendor services

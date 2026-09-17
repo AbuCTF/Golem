@@ -71,6 +71,10 @@ _TOOLS = {
     "apktool": (("static",), "Install apktool or run ./setup.sh."),
     "jadx": (("static",), "Install JADX or run ./setup.sh."),
     "apkid": (("static",), "Install APKiD with the static-analysis extra."),
+    "readelf": (
+        ("static",),
+        "Install LLVM or GNU binutils for native ELF analysis.",
+    ),
     "apksigner": (("static", "install"), "Install Android SDK build-tools."),
     "frida": (("dynamic",), "Install frida-tools and ensure frida is on PATH."),
     "mitmdump": (("proxy",), "Install the proxy extra: pip install 'golem[proxy]'."),
@@ -109,6 +113,8 @@ async def diagnose(*, profile: str = "full") -> DoctorReport:
 
     for name, (features, hint) in _TOOLS.items():
         path = executable(name)
+        if name == "readelf":
+            path = executable("llvm-readelf") or path or executable("greadelf")
         required = profile == "full" or profile in features
         status = "ok" if path else ("error" if required else "warning")
         report.checks.append(
