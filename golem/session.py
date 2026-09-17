@@ -131,6 +131,7 @@ class Session:
         actor_package: str | None = None,
         component: str | None = None,
         authority: str | None = None,
+        content_uri: str | None = None,
         uri: str | None = None,
         host: str | None = None,
         local_path: str | None = None,
@@ -145,6 +146,7 @@ class Session:
             actor_package=actor_package,
             component=component,
             authority=authority,
+            content_uri=content_uri,
             uri=uri,
             host=host,
             local_path=local_path,
@@ -762,6 +764,32 @@ class Session:
             timeout=120,
             error_code="adb_pull_failed",
             hints=["Check the remote path and local destination permissions."],
+        )
+
+    async def ipc_probe(
+        self,
+        request,
+        *,
+        timeout: float = 15,
+        capture_evidence: bool = True,
+        experiment_id: str | None = None,
+    ) -> dict:
+        """Run one typed cross-UID IPC experiment through the probe fixture."""
+        from golem.ipc import IPCProbeRequest, invoke_ipc_probe
+
+        if isinstance(request, dict):
+            request = IPCProbeRequest.from_dict(request)
+        if not isinstance(request, IPCProbeRequest):
+            raise GolemError(
+                "ipc_request_invalid",
+                "request must be an IPCProbeRequest or a validated request object",
+            )
+        return await invoke_ipc_probe(
+            self,
+            request,
+            timeout=timeout,
+            capture_evidence=capture_evidence,
+            experiment_id=experiment_id,
         )
 
     # ── Waits ──

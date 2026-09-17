@@ -183,6 +183,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_experiment`
 - `golem_research_graph`
 - `golem_scope_policy`
+- `golem_ipc_probe`
 
 Static and target tools return bounded summaries by default, including counts,
 top candidates, and absolute paths to the complete JSON artifacts. Set `full`

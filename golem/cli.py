@@ -71,6 +71,7 @@ analysis:
   experiment      record hypotheses, actions, observations, and conclusions
   research        build an evidence-backed attack and finding graph
   scope           apply or inspect a machine-enforced session scope policy
+  ipc             build or run a policy-gated cross-UID IPC probe
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -334,6 +335,19 @@ def main():
     p_scope_apply.add_argument("manifest")
     p_scope_apply.add_argument("--json", action="store_true")
 
+    # cross-UID IPC probe
+    p = sub.add_parser("ipc")
+    p.add_argument("name", help="session name")
+    p_ipc = p.add_subparsers(dest="ipc_cmd", required=True)
+    p_ipc_build = p_ipc.add_parser("build")
+    p_ipc_build.add_argument("--output", help="fixture build directory")
+    p_ipc_build.add_argument("--json", action="store_true")
+    p_ipc_probe = p_ipc.add_parser("probe")
+    p_ipc_probe.add_argument("--spec", required=True, help="IPCProbeRequest JSON file")
+    p_ipc_probe.add_argument("--timeout", type=float, default=15)
+    p_ipc_probe.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
+    p_ipc_probe.add_argument("--json", action="store_true")
+
     # persona
     p = sub.add_parser("persona")
     p.add_argument("seed", help="seed string for consistent identity")
@@ -386,7 +400,7 @@ def main():
     p = sub.add_parser("doctor")
     p.add_argument(
         "--profile",
-        choices=["full", "acquire", "static", "install", "dynamic", "proxy"],
+        choices=["full", "acquire", "static", "install", "dynamic", "ipc", "proxy"],
         default="full",
     )
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -648,6 +662,14 @@ async def _run(args):
         print(json.dumps(payload, indent=2, default=str) if args.json else result.summary())
         return
 
+    if args.command == "ipc" and args.ipc_cmd == "build":
+        from golem.ipc import IPCProbeBuilder
+
+        result = await IPCProbeBuilder(args.output).build()
+        payload = result.to_dict()
+        print(json.dumps(payload, indent=2) if args.json else payload["apk_path"])
+        return
+
     async with Pool() as pool:
         cmd = args.command
 
@@ -684,6 +706,33 @@ async def _run(args):
             print(f"model:    {info.model}")
             print(f"api:      {info.api_level}")
             print(f"device:   {info.state}")
+
+        elif cmd == "ipc":
+            from pathlib import Path
+
+            from golem.errors import GolemError
+            from golem.ipc import IPCProbeRequest
+
+            spec = Path(args.spec).expanduser().resolve()
+            if not spec.is_file() or spec.stat().st_size > 65536:
+                raise GolemError(
+                    "ipc_spec_invalid",
+                    "IPC probe spec must be a readable JSON file no larger than 64 KiB",
+                )
+            try:
+                request = IPCProbeRequest.from_dict(json.loads(spec.read_text()))
+            except json.JSONDecodeError as exc:
+                raise GolemError("ipc_spec_invalid", "IPC probe spec is not valid JSON") from exc
+            session = await pool.get(args.name, launch=True)
+            payload = await session.ipc_probe(
+                request,
+                timeout=args.timeout,
+                experiment_id=args.experiment,
+            )
+            print(json.dumps(payload, indent=2) if args.json else (
+                f"{payload['probe_id']}: {payload['transport_outcome']} "
+                f"(evidence={payload.get('evidence_id', 'none')}, verdict=unassessed)"
+            ))
 
         elif cmd == "observe":
             session = await pool.get(args.name, launch=True)

@@ -65,8 +65,10 @@ class DoctorReport:
 
 
 _TOOLS = {
-    "adb": (("dynamic", "install"), "Install Android platform-tools."),
-    "java": (("static", "dynamic"), "Install a Java 17 or newer runtime."),
+    "adb": (("dynamic", "install", "ipc"), "Install Android platform-tools."),
+    "java": (("static", "dynamic", "ipc"), "Install a Java 17 or newer runtime."),
+    "javac": (("ipc",), "Install a Java development kit."),
+    "apkanalyzer": (("ipc",), "Install Android SDK command-line tools."),
     "gplaydl": (("acquire",), "Install the play extra: pip install 'golem[play]'."),
     "apktool": (("static",), "Install apktool or run ./setup.sh."),
     "jadx": (("static",), "Install JADX or run ./setup.sh."),
@@ -75,7 +77,7 @@ _TOOLS = {
         ("static",),
         "Install LLVM or GNU binutils for native ELF analysis.",
     ),
-    "apksigner": (("static", "install"), "Install Android SDK build-tools."),
+    "apksigner": (("static", "install", "ipc"), "Install Android SDK build-tools."),
     "frida": (("dynamic",), "Install frida-tools and ensure frida is on PATH."),
     "mitmdump": (("proxy",), "Install the proxy extra: pip install 'golem[proxy]'."),
 }
@@ -84,10 +86,10 @@ _TOOLS = {
 async def diagnose(*, profile: str = "full") -> DoctorReport:
     """Inspect the local host without mutating it.
 
-    ``profile`` may be full, acquire, static, install, dynamic, or proxy. A
+    ``profile`` may be full, acquire, static, install, dynamic, ipc, or proxy. A
     missing tool is an error only when the selected profile requires it.
     """
-    if profile not in {"full", "acquire", "static", "install", "dynamic", "proxy"}:
+    if profile not in {"full", "acquire", "static", "install", "dynamic", "ipc", "proxy"}:
         raise ValueError(f"unknown doctor profile: {profile}")
 
     report = DoctorReport(
@@ -151,7 +153,7 @@ async def diagnose(*, profile: str = "full") -> DoctorReport:
     }
     for name, path in sdk_tools.items():
         found = path.is_file() or executable(name) is not None
-        required = profile in {"full", "dynamic"}
+        required = profile in {"full", "dynamic", "ipc"}
         report.checks.append(
             Check(
                 f"android-{name}",
@@ -163,6 +165,28 @@ async def diagnose(*, profile: str = "full") -> DoctorReport:
                 else "Set ANDROID_HOME or install Android command-line tools.",
             )
         )
+
+    for name, path, hint in [
+        (
+            "android-platform-35",
+            config.ANDROID_HOME / "platforms" / "android-35" / "android.jar",
+            "Install Android SDK platform 35.",
+        ),
+        (
+            "android-build-tools-35.0.0",
+            config.ANDROID_HOME / "build-tools" / "35.0.0" / "apksigner",
+            "Install Android SDK build-tools 35.0.0.",
+        ),
+    ]:
+        found = path.is_file() or (path.with_suffix(".bat").is_file() if os.name == "nt" else False)
+        required = profile in {"full", "ipc"}
+        report.checks.append(Check(
+            name,
+            "ok" if found else ("error" if required else "warning"),
+            str(path) if found else "not found",
+            ("ipc",),
+            None if found else hint,
+        ))
 
     if platform.system() == "Linux":
         kvm = Path("/dev/kvm")

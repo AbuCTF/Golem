@@ -27,6 +27,7 @@ class PolicyDecision:
     actor_package: str | None = None
     component: str | None = None
     authority: str | None = None
+    content_uri: str | None = None
     host: str | None = None
     scheme: str | None = None
     local_path: str | None = None
@@ -63,6 +64,7 @@ class ScopePolicy:
         self.actor_packages = _strings(data, "actor_packages")
         self.components = _strings(data, "components")
         self.authorities = _strings(data, "authorities")
+        self.content_uri_patterns = _strings(data, "content_uri_patterns")
         self.hosts = _strings(data, "hosts")
         self.uri_schemes = _strings(data, "uri_schemes")
         self.allowed_actions = _strings(data, "allowed_actions")
@@ -100,6 +102,7 @@ class ScopePolicy:
         actor_package: str | None = None,
         component: str | None = None,
         authority: str | None = None,
+        content_uri: str | None = None,
         host: str | None = None,
         scheme: str | None = None,
         local_path: str | None = None,
@@ -127,6 +130,8 @@ class ScopePolicy:
             allowed, reason = False, "component_out_of_scope"
         elif authority is not None and not _matches(authority, self.authorities):
             allowed, reason = False, "authority_out_of_scope"
+        elif content_uri is not None and not _matches(content_uri, self.content_uri_patterns):
+            allowed, reason = False, "content_uri_out_of_scope"
         elif host is not None and not _matches(host, self.hosts):
             allowed, reason = False, "host_out_of_scope"
         elif scheme is not None and not _matches(scheme, self.uri_schemes):
@@ -150,6 +155,7 @@ class ScopePolicy:
             actor_package=actor_package,
             component=component,
             authority=authority,
+            content_uri=content_uri,
             host=host,
             scheme=scheme,
             local_path=local_path,
@@ -228,6 +234,7 @@ class PolicyGate:
         actor_package: str | None = None,
         component: str | None = None,
         authority: str | None = None,
+        content_uri: str | None = None,
         uri: str | None = None,
         host: str | None = None,
         local_path: str | None = None,
@@ -249,6 +256,7 @@ class PolicyGate:
                 actor_package=actor_package,
                 component=component,
                 authority=authority,
+                content_uri=content_uri,
                 host=effective_host,
                 scheme=scheme,
                 local_path=local_path,
@@ -262,6 +270,7 @@ class PolicyGate:
             actor_package=actor_package,
             component=component,
             authority=authority,
+            content_uri=content_uri,
             host=effective_host,
             scheme=scheme,
             local_path=local_path,

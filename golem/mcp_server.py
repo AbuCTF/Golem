@@ -183,10 +183,52 @@ def create_mcp_server():
                         "classification": {"type": "string"},
                         "device": {"type": "string"},
                         "package": {"type": "string"},
+                        "actor_package": {"type": "string"},
+                        "component": {"type": "string"},
+                        "authority": {"type": "string"},
+                        "content_uri": {"type": "string"},
                         "uri": {"type": "string"},
                         "host": {"type": "string"},
                     },
                     "required": ["session", "action"],
+                },
+            ),
+            Tool(
+                name="golem_ipc_probe",
+                description="Run one typed, policy-gated IPC request from a separately signed unprivileged fixture. Returns transport observations and evidence, never an automatic vulnerability verdict.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "request": {
+                            "type": "object",
+                            "properties": {
+                                "schema_version": {"type": "integer", "const": 1},
+                                "operation": {
+                                    "type": "string",
+                                    "enum": ["activity", "service", "broadcast", "provider_query", "provider_open_file"],
+                                },
+                                "target_package": {"type": "string"},
+                                "component": {"type": ["string", "null"]},
+                                "uri": {"type": ["string", "null"]},
+                                "action": {"type": ["string", "null"]},
+                                "categories": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                                "extras": {"type": "object"},
+                                "projection": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+                                "selection": {"type": ["string", "null"]},
+                                "selection_args": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+                                "sort_order": {"type": ["string", "null"]},
+                                "flags": {"type": "integer", "const": 0},
+                                "user_id": {"type": "integer", "minimum": 0, "maximum": 999},
+                            },
+                            "required": ["operation", "target_package"],
+                            "additionalProperties": False,
+                        },
+                        "timeout": {"type": "number", "minimum": 0.1, "maximum": 120, "default": 15},
+                        "experiment_id": {"type": "string"},
+                    },
+                    "required": ["session", "request"],
+                    "additionalProperties": False,
                 },
             ),
             Tool(
@@ -803,6 +845,10 @@ def create_mcp_server():
                         arguments.get("classification", ""),
                         device=arguments.get("device"),
                         package=arguments.get("package"),
+                        actor_package=arguments.get("actor_package"),
+                        component=arguments.get("component"),
+                        authority=arguments.get("authority"),
+                        content_uri=arguments.get("content_uri"),
                         uri=arguments.get("uri"),
                         host=arguments.get("host"),
                     ).to_dict()
@@ -811,6 +857,17 @@ def create_mcp_server():
                     raise GolemError(
                         "policy_action_invalid", f"unknown scope policy action: {action}"
                     )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_ipc_probe":
+                pool = await _get_pool()
+                session = await pool.get(arguments["session"], launch=True)
+                payload = await session.ipc_probe(
+                    arguments["request"],
+                    timeout=float(arguments.get("timeout", 15)),
+                    capture_evidence=True,
+                    experiment_id=arguments.get("experiment_id"),
+                )
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 
             if name == "golem_sessions":

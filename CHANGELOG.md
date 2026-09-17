@@ -21,6 +21,9 @@
 - Added strict session-name validation and cross-process locking for evidence, experiment, research-graph, and policy state.
 - Bounded Frida message retention, exposed dropped-event counters and instrumentation errors, and stopped inferring redaction guarantees from payload field names.
 - Expanded WebView message-port coverage to dynamically discovered concrete classes and limited static hybrid correlation to first-party signals.
+- Added a policy-gated cross-UID IPC probe backed by a reproducibly built, separately signed, permissionless instrumentation fixture.
+- Added strict component/provider ownership checks against installed manifests, complete actor/target identity records, content-URI path boundaries, bounded hashed provider output, neutral outcome semantics, and automatic fixture cleanup.
+- Exposed IPC probes through Python sessions, CLI, daemon JSON-RPC, and one bounded MCP tool.
 
 ## v0.7.1
 

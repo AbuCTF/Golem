@@ -17,6 +17,7 @@ Example `scope.json`:
   "actor_packages": ["dev.golem.probe"],
   "components": ["com.example.target/*"],
   "authorities": ["com.example.target.provider"],
+  "content_uri_patterns": ["content://com.example.target.provider/public/*"],
   "hosts": ["127.0.0.1", "10.0.2.2"],
   "uri_schemes": ["https", "example"],
   "local_paths": ["/absolute/path/to/engagement/**"],
@@ -67,3 +68,9 @@ their exact host and device paths to match.
 `allowed_classes` is an authorization ceiling, not a request to perform every
 operation in that class. Keep the manifest as narrow as the engagement permits.
 Do not add wildcard hosts, packages, or devices merely to silence a denial.
+
+IPC probes additionally match the complete normalized content URI against
+`content_uri_patterns`; allowing an authority alone never authorizes every path
+under that provider. A typical provider policy also needs `device.read`,
+`ipc.fixture.install`, `ipc.fixture.uninstall`, and the exact `ipc.provider.*`
+operation. See [Cross-UID IPC probes](ipc-probes.md).

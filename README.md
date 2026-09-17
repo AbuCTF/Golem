@@ -101,6 +101,7 @@ golem experiment test-phone start "exported service" "an untrusted caller can wr
 golem research test-phone add hypothesis "untrusted input may cross the app boundary"
 golem research test-phone summary --json
 golem scope test-phone apply ./scope.json --json
+golem ipc test-phone probe --spec ./provider-query.json --json
 golem close test-phone
 golem destroy test-phone
 
@@ -247,6 +248,7 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Device personas** | 6 real device profiles, 6 carriers, seeded PRNG for consistent fingerprints |
 | **Evidence store** | Screenshot, traffic, Frida, shell, observe capture with index |
 | **Health monitoring** | Battery, memory, disk, u2 responsiveness, periodic checks |
+| **Cross-UID IPC** | Typed Activity, Service, Receiver, and read-only Provider probes from a separate unprivileged app identity |
 | **Multi-session** | Parallel observe/screenshot/action, SessionGroup, cross-account testing |
 | **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
 | **MCP server** | 43 acquisition, analysis, experiment, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |

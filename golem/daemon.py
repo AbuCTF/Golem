@@ -239,6 +239,15 @@ class Daemon:
         session = await self._pool.get(params["name"], launch=True)
         return await session.app_list()
 
+    async def _rpc_ipc_probe(self, params: dict) -> dict:
+        session = await self._pool.get(params["name"], launch=True)
+        return await session.ipc_probe(
+            params["request"],
+            timeout=float(params.get("timeout", 15)),
+            capture_evidence=True,
+            experiment_id=params.get("experiment_id"),
+        )
+
     async def _rpc_frida_attach(self, params: dict) -> dict:
         session = await self._pool.get(params["name"], launch=True)
         await session.frida_attach(params["target"])

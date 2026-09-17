@@ -132,3 +132,31 @@ def test_file_transfer_checks_both_host_and_device_paths():
         local_path="/etc/shadow",
         device_path="/data/local/tmp/golem/canary.txt",
     ).reason == "local_path_out_of_scope"
+
+
+def test_content_provider_scope_matches_the_complete_uri_path():
+    policy = ScopePolicy(_policy(
+        allowed_actions=["ipc.provider.query"],
+        allowed_classes=["read"],
+        actor_packages=["dev.golem.probe"],
+        authorities=["com.example.target.items"],
+        content_uri_patterns=["content://com.example.target.items/public/*"],
+    ))
+    allowed = policy.decide(
+        "ipc.provider.query",
+        "read",
+        package="com.example.target",
+        actor_package="dev.golem.probe",
+        authority="com.example.target.items",
+        content_uri="content://com.example.target.items/public/7",
+    )
+    denied = policy.decide(
+        "ipc.provider.query",
+        "read",
+        package="com.example.target",
+        actor_package="dev.golem.probe",
+        authority="com.example.target.items",
+        content_uri="content://com.example.target.items/private/7",
+    )
+    assert allowed.allowed is True
+    assert denied.reason == "content_uri_out_of_scope"
