@@ -134,6 +134,9 @@ class Session:
         content_uri: str | None = None,
         uri: str | None = None,
         host: str | None = None,
+        http_origin: str | None = None,
+        http_path: str | None = None,
+        http_method: str | None = None,
         local_path: str | None = None,
         device_path: str | None = None,
         raw_capability: str | None = None,
@@ -149,6 +152,9 @@ class Session:
             content_uri=content_uri,
             uri=uri,
             host=host,
+            http_origin=http_origin,
+            http_path=http_path,
+            http_method=http_method,
             local_path=local_path,
             device_path=device_path,
             raw_capability=raw_capability,
@@ -790,6 +796,32 @@ class Session:
             timeout=timeout,
             capture_evidence=capture_evidence,
             experiment_id=experiment_id,
+        )
+
+    async def api_diff(
+        self,
+        plan,
+        *,
+        state_probe=None,
+        state_controller=None,
+        capture_evidence: bool = True,
+        experiment_id: str | None = None,
+        environ=None,
+    ) -> dict:
+        """Run a policy-gated local API differential without requiring a device."""
+        from golem.api_diff import run_api_differential
+
+        return await run_api_differential(
+            plan,
+            session_name=self.name,
+            policy_gate=self.policy,
+            evidence_store=self.evidence,
+            experiment_store=self.experiments,
+            state_probe=state_probe,
+            state_controller=state_controller,
+            capture_evidence=capture_evidence,
+            experiment_id=experiment_id,
+            environ=environ,
         )
 
     # ── Waits ──

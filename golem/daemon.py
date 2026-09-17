@@ -117,6 +117,18 @@ class Daemon:
             result = await handler(params)
             return {"id": req_id, "result": result}
         except Exception as e:
+            from golem.errors import GolemError
+
+            if isinstance(e, GolemError):
+                log.warning("RPC %s failed with %s", method, e.code)
+                return {
+                    "id": req_id,
+                    "error": {
+                        "code": -32000,
+                        "message": e.message,
+                        "data": e.to_dict()["error"],
+                    },
+                }
             log.exception("RPC error in %s", method)
             return {"id": req_id, "error": {"code": -32000, "message": str(e)}}
 
@@ -247,6 +259,26 @@ class Daemon:
             capture_evidence=True,
             experiment_id=params.get("experiment_id"),
         )
+
+    async def _rpc_api_diff(self, params: dict) -> dict:
+        from golem.api_diff import (
+            DifferentialPlan,
+            differential_plan_summary,
+            run_api_differential_for_session,
+        )
+        from golem.errors import GolemError
+
+        plan = DifferentialPlan.from_dict(params["plan"])
+        action = params.get("action", "run")
+        if action == "validate":
+            return differential_plan_summary(plan)
+        if action == "run":
+            return await run_api_differential_for_session(
+                plan,
+                session_name=params["name"],
+                experiment_id=params.get("experiment_id"),
+            )
+        raise GolemError("api_diff_action_invalid", f"unknown API differential action: {action}")
 
     async def _rpc_frida_attach(self, params: dict) -> dict:
         session = await self._pool.get(params["name"], launch=True)

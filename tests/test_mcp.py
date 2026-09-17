@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from mcp.types import ListToolsRequest
+from mcp.types import CallToolRequest, ListToolsRequest
 
 from golem.mcp_server import create_mcp_server
 
@@ -20,7 +20,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 46
+    assert len(tools) == len(by_name) == 47
 
     expected = {
         "golem_doctor",
@@ -38,6 +38,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_research_graph",
         "golem_scope_policy",
         "golem_ipc_probe",
+        "golem_api_diff",
     }
     assert expected <= by_name.keys()
     assert (
@@ -60,3 +61,42 @@ def test_mcp_advertises_complete_agent_workflow():
         ]["default"]
         is False
     )
+
+
+def test_mcp_api_diff_validation_never_executes_the_plan():
+    async def validate():
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](CallToolRequest(params={
+            "name": "golem_api_diff",
+            "arguments": {
+                "session": "local-api",
+                "action": "validate",
+                "plan": {
+                    "schema_version": 1,
+                    "id": "authz-read",
+                    "request": {
+                        "id": "record",
+                        "method": "GET",
+                        "url": "http://127.0.0.1:8080/record",
+                        "headers": {"Authorization": "Bearer ${secret.token}"},
+                    },
+                    "principals": {
+                        "owner": {"secrets": {"token": {"provider": "env", "key": "OWNER_TOKEN"}}},
+                        "other": {"secrets": {"token": {"provider": "env", "key": "OTHER_TOKEN"}}},
+                    },
+                    "cases": [{
+                        "id": "other",
+                        "control_principal": "owner",
+                        "mutation": {"dimension": "principal", "value": "other"},
+                    }],
+                },
+            },
+        }))
+        return result.root.content[0].text
+
+    import json
+
+    payload = json.loads(asyncio.run(validate()))
+    assert payload["validated"] is True
+    assert payload["executed"] is False
+    assert payload["required_secret_env_keys"] == ["OTHER_TOKEN", "OWNER_TOKEN"]

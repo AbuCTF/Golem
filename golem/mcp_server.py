@@ -189,6 +189,9 @@ def create_mcp_server():
                         "content_uri": {"type": "string"},
                         "uri": {"type": "string"},
                         "host": {"type": "string"},
+                        "http_origin": {"type": "string"},
+                        "http_path": {"type": "string"},
+                        "http_method": {"type": "string"},
                     },
                     "required": ["session", "action"],
                 },
@@ -228,6 +231,21 @@ def create_mcp_server():
                         "experiment_id": {"type": "string"},
                     },
                     "required": ["session", "request"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
+                name="golem_api_diff",
+                description="Validate or run a bounded local API differential plan. Runs require a human-installed scope policy and policy-approved environment secret names. Redirects are not followed and results are observations, never automatic vulnerability verdicts.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "action": {"type": "string", "enum": ["validate", "run"]},
+                        "plan": {"type": "object"},
+                        "experiment_id": {"type": "string"},
+                    },
+                    "required": ["session", "action", "plan"],
                     "additionalProperties": False,
                 },
             ),
@@ -851,6 +869,9 @@ def create_mcp_server():
                         content_uri=arguments.get("content_uri"),
                         uri=arguments.get("uri"),
                         host=arguments.get("host"),
+                        http_origin=arguments.get("http_origin"),
+                        http_path=arguments.get("http_path"),
+                        http_method=arguments.get("http_method"),
                     ).to_dict()
                 else:
                     from golem.errors import GolemError
@@ -868,6 +889,28 @@ def create_mcp_server():
                     capture_evidence=True,
                     experiment_id=arguments.get("experiment_id"),
                 )
+                return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_api_diff":
+                from golem.api_diff import (
+                    DifferentialPlan,
+                    differential_plan_summary,
+                    run_api_differential_for_session,
+                )
+
+                plan = DifferentialPlan.from_dict(arguments["plan"])
+                action = arguments["action"]
+                if action == "validate":
+                    payload = differential_plan_summary(plan)
+                elif action == "run":
+                    payload = await run_api_differential_for_session(
+                        plan,
+                        session_name=arguments["session"],
+                        experiment_id=arguments.get("experiment_id"),
+                    )
+                else:
+                    from golem.errors import GolemError
+                    raise GolemError("api_diff_action_invalid", f"unknown API differential action: {action}")
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
 
             if name == "golem_sessions":

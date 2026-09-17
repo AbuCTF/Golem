@@ -25,6 +25,8 @@
 - Added strict component/provider ownership checks against installed manifests, complete actor/target identity records, content-URI path boundaries, bounded hashed provider output, neutral outcome semantics, and automatic fixture cleanup.
 - Exposed IPC probes through Python sessions, CLI, daemon JSON-RPC, and one bounded MCP tool.
 - Added deterministic `ipc_probe_plan` candidates to static reports, preserving per-filter intent data, effective permissions, export provenance, split-manifest sources, and an explicit unvalidated status.
+- Added policy-gated local API differential plans with principal, path, query, header, and JSON-pointer mutations.
+- Added fail-closed state isolation for write-method comparisons, policy-bound reset/probe endpoints, cancellation-shielded cleanup, redirect refusal, bounded and secret-redacted observations, neutral verdict semantics, evidence/experiment events, and Python, CLI, daemon, and MCP surfaces.
 
 ## v0.7.1
 

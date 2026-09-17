@@ -30,6 +30,9 @@ class PolicyDecision:
     content_uri: str | None = None
     host: str | None = None
     scheme: str | None = None
+    http_origin: str | None = None
+    http_path: str | None = None
+    http_method: str | None = None
     local_path: str | None = None
     device_path: str | None = None
 
@@ -67,10 +70,14 @@ class ScopePolicy:
         self.content_uri_patterns = _strings(data, "content_uri_patterns")
         self.hosts = _strings(data, "hosts")
         self.uri_schemes = _strings(data, "uri_schemes")
+        self.http_origins = _strings(data, "http_origins")
+        self.http_path_patterns = _strings(data, "http_path_patterns")
+        self.http_methods = _strings(data, "http_methods")
         self.allowed_actions = _strings(data, "allowed_actions")
         self.allowed_classes = _strings(data, "allowed_classes")
         self.local_paths = _strings(data, "local_paths")
         self.device_paths = _strings(data, "device_paths")
+        self.secret_env_keys = _strings(data, "secret_env_keys")
         self.allow_raw_shell = data.get("allow_raw_shell", False) is True
         self.allow_raw_frida = data.get("allow_raw_frida", False) is True
         invalid_classes = sorted(set(self.allowed_classes) - self.ACTION_CLASSES)
@@ -104,6 +111,9 @@ class ScopePolicy:
         authority: str | None = None,
         content_uri: str | None = None,
         host: str | None = None,
+        http_origin: str | None = None,
+        http_path: str | None = None,
+        http_method: str | None = None,
         scheme: str | None = None,
         local_path: str | None = None,
         device_path: str | None = None,
@@ -136,6 +146,12 @@ class ScopePolicy:
             allowed, reason = False, "host_out_of_scope"
         elif scheme is not None and not _matches(scheme, self.uri_schemes):
             allowed, reason = False, "uri_scheme_not_allowed"
+        elif http_origin is not None and http_origin not in self.http_origins:
+            allowed, reason = False, "http_origin_out_of_scope"
+        elif http_path is not None and not _matches(http_path, self.http_path_patterns):
+            allowed, reason = False, "http_path_out_of_scope"
+        elif http_method is not None and http_method not in self.http_methods:
+            allowed, reason = False, "http_method_not_allowed"
         elif local_path is not None and not _matches(local_path, self.local_paths):
             allowed, reason = False, "local_path_out_of_scope"
         elif device_path is not None and not _matches(device_path, self.device_paths):
@@ -158,6 +174,9 @@ class ScopePolicy:
             content_uri=content_uri,
             host=host,
             scheme=scheme,
+            http_origin=http_origin,
+            http_path=http_path,
+            http_method=http_method,
             local_path=local_path,
             device_path=device_path,
         )
@@ -237,6 +256,9 @@ class PolicyGate:
         content_uri: str | None = None,
         uri: str | None = None,
         host: str | None = None,
+        http_origin: str | None = None,
+        http_path: str | None = None,
+        http_method: str | None = None,
         local_path: str | None = None,
         device_path: str | None = None,
         raw_capability: str | None = None,
@@ -259,6 +281,9 @@ class PolicyGate:
                 content_uri=content_uri,
                 host=effective_host,
                 scheme=scheme,
+                http_origin=http_origin,
+                http_path=http_path,
+                http_method=http_method,
                 local_path=local_path,
                 device_path=device_path,
             )
@@ -273,6 +298,9 @@ class PolicyGate:
             content_uri=content_uri,
             host=effective_host,
             scheme=scheme,
+            http_origin=http_origin,
+            http_path=http_path,
+            http_method=http_method,
             local_path=local_path,
             device_path=device_path,
             raw_capability=raw_capability,

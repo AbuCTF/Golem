@@ -184,6 +184,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_research_graph`
 - `golem_scope_policy`
 - `golem_ipc_probe`
+- `golem_api_diff`
 
 Static and target tools return bounded summaries by default, including counts,
 top candidates, and absolute paths to the complete JSON artifacts. Set `full`
@@ -214,3 +215,11 @@ Poll the returned job ID with `golem_job_status`, use `golem_job_list` to find
 recent work, and cancel with `golem_job_cancel` when the hypothesis changes.
 Cancellation propagates to the analyzer subprocess, so it does not leave a
 JADX or apktool process running after the job is stopped.
+
+Use `golem_api_diff` for one-variable-at-a-time authorization comparisons
+against a local fixture. Validate the plan first. A run requires a
+human-installed policy that permits `api.diff.run` and `api.diff.request`, the
+exact loopback origin/path/method, and every referenced secret
+environment-variable name. The
+tool does not follow redirects or infer a vulnerability from a difference. See
+[Local API differential testing](api-differential.md).

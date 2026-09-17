@@ -160,3 +160,51 @@ def test_content_provider_scope_matches_the_complete_uri_path():
     )
     assert allowed.allowed is True
     assert denied.reason == "content_uri_out_of_scope"
+
+
+def test_api_policy_binds_exact_origin_path_and_method():
+    policy = ScopePolicy(_policy(
+        allowed_actions=["api.diff.run", "api.diff.request"],
+        allowed_classes=["read", "remote_write"],
+        hosts=["127.0.0.1"],
+        uri_schemes=["http"],
+        http_origins=["http://127.0.0.1:18080"],
+        http_path_patterns=["/fixture/*"],
+        http_methods=["GET", "POST"],
+    ))
+    assert policy.decide(
+        "api.diff.request",
+        "read",
+        host="127.0.0.1",
+        scheme="http",
+        http_origin="http://127.0.0.1:18080",
+        http_path="/fixture/item",
+        http_method="GET",
+    ).allowed
+    assert policy.decide(
+        "api.diff.request",
+        "read",
+        host="127.0.0.1",
+        scheme="http",
+        http_origin="http://127.0.0.1:19090",
+        http_path="/fixture/item",
+        http_method="GET",
+    ).reason == "http_origin_out_of_scope"
+    assert policy.decide(
+        "api.diff.request",
+        "read",
+        host="127.0.0.1",
+        scheme="http",
+        http_origin="http://127.0.0.1:18080",
+        http_path="/admin",
+        http_method="GET",
+    ).reason == "http_path_out_of_scope"
+    assert policy.decide(
+        "api.diff.request",
+        "read",
+        host="127.0.0.1",
+        scheme="http",
+        http_origin="http://127.0.0.1:18080",
+        http_path="/fixture/item",
+        http_method="DELETE",
+    ).reason == "http_method_not_allowed"

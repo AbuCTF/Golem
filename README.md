@@ -102,6 +102,8 @@ golem research test-phone add hypothesis "untrusted input may cross the app boun
 golem research test-phone summary --json
 golem scope test-phone apply ./scope.json --json
 golem ipc test-phone probe --spec ./provider-query.json --json
+golem api-diff test-phone validate --plan ./ownership.json --json
+golem api-diff test-phone run --plan ./ownership.json --json
 golem close test-phone
 golem destroy test-phone
 
@@ -114,6 +116,8 @@ golem mcp
 
 For autonomous testing, bind the session to a short-lived authorization
 manifest first. See [scope policy](docs/scope-policy.md).
+For bounded control/mutant authorization checks against a loopback fixture, see
+[local API differential testing](docs/api-differential.md).
 
 #### Direct Client
 

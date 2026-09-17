@@ -72,6 +72,7 @@ analysis:
   research        build an evidence-backed attack and finding graph
   scope           apply or inspect a machine-enforced session scope policy
   ipc             build or run a policy-gated cross-UID IPC probe
+  api-diff        validate or run a policy-gated local API differential plan
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -348,6 +349,17 @@ def main():
     p_ipc_probe.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
     p_ipc_probe.add_argument("--json", action="store_true")
 
+    # local API differential
+    p = sub.add_parser("api-diff")
+    p.add_argument("name", help="session namespace used for policy and evidence")
+    p_api_diff = p.add_subparsers(dest="api_diff_cmd", required=True)
+    for action in ("validate", "run"):
+        p_action = p_api_diff.add_parser(action)
+        p_action.add_argument("--plan", required=True, help="versioned differential plan JSON file")
+        if action == "run":
+            p_action.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
+        p_action.add_argument("--json", action="store_true")
+
     # persona
     p = sub.add_parser("persona")
     p.add_argument("seed", help="seed string for consistent identity")
@@ -611,6 +623,43 @@ async def _run(args):
             )
         else:
             print(f"scope not configured: {payload['warning']}")
+        return
+
+    if args.command == "api-diff":
+        from pathlib import Path
+
+        from golem.api_diff import (
+            MAX_PLAN_BYTES,
+            DifferentialPlan,
+            differential_plan_summary,
+            run_api_differential_for_session,
+        )
+        from golem.errors import GolemError
+
+        path = Path(args.plan).expanduser().resolve()
+        if not path.is_file() or path.stat().st_size > MAX_PLAN_BYTES:
+            raise GolemError(
+                "api_diff_plan_invalid",
+                "API differential plan must be a readable JSON file no larger than 256 KiB",
+            )
+        try:
+            plan = DifferentialPlan.from_dict(json.loads(path.read_text()))
+        except json.JSONDecodeError as exc:
+            raise GolemError("api_diff_plan_invalid", "API differential plan is not valid JSON") from exc
+        if args.api_diff_cmd == "validate":
+            payload = differential_plan_summary(plan)
+        else:
+            payload = await run_api_differential_for_session(
+                plan,
+                session_name=args.name,
+                experiment_id=args.experiment,
+            )
+        print(json.dumps(payload, indent=2) if args.json else (
+            f"{plan.id}: validated {len(plan.cases)} case(s), not executed"
+            if args.api_diff_cmd == "validate"
+            else f"{plan.id}: compared {len(plan.cases)} case(s) "
+                 f"(evidence={payload.get('evidence_id', 'none')}, verdict=unassessed)"
+        ))
         return
 
     if args.command == "pull":

@@ -19,13 +19,19 @@ Example `scope.json`:
   "authorities": ["com.example.target.provider"],
   "content_uri_patterns": ["content://com.example.target.provider/public/*"],
   "hosts": ["127.0.0.1", "10.0.2.2"],
-  "uri_schemes": ["https", "example"],
+  "uri_schemes": ["http", "https", "example"],
+  "http_origins": ["http://127.0.0.1:18080"],
+  "http_path_patterns": ["/fixture/*"],
+  "http_methods": ["GET"],
   "local_paths": ["/absolute/path/to/engagement/**"],
   "device_paths": ["/data/local/tmp/golem/**"],
+  "secret_env_keys": ["OWNER_TOKEN", "OTHER_TOKEN"],
   "allow_raw_shell": false,
   "allow_raw_frida": false,
   "allowed_actions": [
     "app.*",
+    "api.diff.run",
+    "api.diff.request",
     "checkpoint.*",
     "device.read",
     "instrument.*",
@@ -47,6 +53,8 @@ golem scope target-session status --json
 Patterns use case-sensitive shell-style matching. Every supplied boundary must
 match: operation, action class, device serial, target or actor package,
 component, provider authority, host, URI scheme, and any local or device path.
+HTTP operations may additionally bind the exact normalized origin, path pattern,
+and method. Origins are exact strings rather than wildcard patterns.
 An expired policy fails closed. Once configured, every allowed or denied
 consequential action is appended to `policy-audit.jsonl` in the session profile.
 Denied actions return the stable `policy_denied` error before the target action
@@ -74,3 +82,14 @@ IPC probes additionally match the complete normalized content URI against
 under that provider. A typical provider policy also needs `device.read`,
 `ipc.fixture.install`, `ipc.fixture.uninstall`, and the exact `ipc.provider.*`
 operation. See [Cross-UID IPC probes](ipc-probes.md).
+
+API differential plans never contain credential values. They refer to environment
+variable names, and every referenced name must also appear in
+`secret_env_keys`. This is a separate human-controlled boundary: an MCP client
+cannot install or replace the policy and therefore cannot choose an arbitrary
+process environment variable to inject into a request. The current API
+differential transport accepts numeric loopback HTTP(S) targets only. Add both
+`api.diff.run` and `api.diff.request`, the exact normalized origin (including
+port), an explicit path pattern and method, the literal loopback host, and the
+matching URI scheme. See
+[Local API differential testing](api-differential.md).
