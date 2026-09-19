@@ -1517,6 +1517,18 @@ async def _run(args):
                 await asyncio.sleep(args.duration)
             result["messages"] = (await session.frida_messages())[-250:]
             result["message_stats"] = session.frida_message_stats()
+            detached = next(
+                (
+                    message["payload"]
+                    for message in reversed(result["messages"])
+                    if message.get("payload", {}).get("type") == "detached"
+                ),
+                None,
+            )
+            if detached:
+                result["ok"] = False
+                result["detached_reason"] = detached.get("reason")
+                result["target_crashed"] = bool(detached.get("crash"))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
             else:

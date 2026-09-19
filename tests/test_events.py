@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 
+from golem import config
 from golem.events import runtime_event
 from golem.frida_bridge import FridaBridge, ScriptHandle
 
@@ -94,3 +96,76 @@ def test_async_frida_error_becomes_a_visible_degraded_event():
     assert message["payload"]["type"] == "instrumentation_error"
     assert message["event"]["kind"] == "instrumentation_error"
     assert handle.degraded is True
+
+
+def test_multiple_frida_monitors_share_one_java_agent(tmp_path, monkeypatch):
+    class FakeScript:
+        def __init__(self):
+            self.callback = None
+            self.loaded = False
+            self.unloaded = False
+
+        def on(self, event, callback):
+            assert event == "message"
+            self.callback = callback
+
+        def load(self):
+            self.loaded = True
+
+        def unload(self):
+            self.unloaded = True
+
+    class FakeSession:
+        def __init__(self):
+            self.script = FakeScript()
+            self.source = None
+
+        def create_script(self, source):
+            self.source = source
+            return self.script
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "first.js").write_text("send({type: 'first'});")
+    (scripts / "second.js").write_text("send({type: 'second'});")
+    monkeypatch.setattr(config, "FRIDA_SCRIPTS_DIR", scripts)
+
+    bridge = FridaBridge("emulator-5554", session_name="target")
+    session = FakeSession()
+    bridge._session = session
+
+    async def unchanged(name, source):
+        return source
+
+    bridge._bridge_aware_source = unchanged
+    handles = asyncio.run(bridge.load_scripts("first", "second"))
+
+    assert len(handles) == 2
+    assert handles[0].script is handles[1].script
+    assert session.script.loaded is True
+    assert session.source.count("globalThis.send") == 2
+
+    session.script.callback(
+        {
+            "type": "send",
+            "payload": {"type": "ready", "__golem_script": "second"},
+        },
+        None,
+    )
+    assert bridge.get_messages("second")[0]["payload"] == {"type": "ready"}
+
+    asyncio.run(bridge.unload_script("first"))
+    assert session.script.unloaded is True
+    assert bridge.loaded_scripts == []
+
+
+def test_frida_crash_reports_are_bounded_and_fingerprinted():
+    bridge = FridaBridge("emulator-5554", session_name="target")
+    crash = "frame\n" * 10000
+
+    bridge._handle_detached("process-terminated", crash)
+
+    payload = bridge.get_messages()[0]["payload"]
+    assert len(payload["crash"]) <= 8195
+    assert payload["crash_truncated"] is True
+    assert len(payload["crash_sha256"]) == 64

@@ -1,126 +1,103 @@
-/*
- * Crypto monitor — logs encryption/decryption/hashing operations.
- * Useful for finding hardcoded keys, weak algorithms, and crypto misuse.
- */
+'use strict';
 
 Java.perform(function () {
-    // 1. Cipher — track encrypt/decrypt with algorithm details
+    function stack() {
+        var frames = Java.use('java.lang.Thread').currentThread().getStackTrace();
+        var out = [];
+        for (var i = 3; i < Math.min(frames.length, 9); i++) {
+            var frame = String(frames[i]);
+            if (frame.indexOf('frida') === -1 && frame.indexOf('dalvik') === -1) out.push(frame);
+        }
+        return out.join(' < ');
+    }
+
     try {
-        var Cipher = Java.use("javax.crypto.Cipher");
-        Cipher.doFinal.overload("[B").implementation = function (input) {
-            var result = this.doFinal(input);
-            var algo = this.getAlgorithm();
-            var mode = this.getBlockMode ? this.getBlockMode() : "?";
+        var Cipher = Java.use('javax.crypto.Cipher');
+        var cipherFinal = Cipher.doFinal.overload('[B');
+        cipherFinal.implementation = function (input) {
+            var result = cipherFinal.call(this, input);
             send({
-                type: "crypto",
-                op: this.getOpmode() === 1 ? "encrypt" : "decrypt",
-                algorithm: algo,
-                input_len: input.length,
-                output_len: result.length,
-                input_hex: _bytesToHex(input, 64),
-                stack: _shortStack(),
+                type: 'crypto',
+                op: 'doFinal',
+                algorithm: String(this.getAlgorithm()),
+                input_length: input ? input.length : 0,
+                output_length: result ? result.length : 0,
+                stack: stack(),
             });
             return result;
         };
-        send({ type: "hook", target: "Cipher.doFinal", status: "monitoring" });
-    } catch (e) {}
+    } catch (error) {
+        send({ type: 'coverage', target: 'Cipher.doFinal', status: 'unavailable' });
+    }
 
-    // 2. SecretKeySpec — log key material
     try {
-        var SecretKeySpec = Java.use("javax.crypto.spec.SecretKeySpec");
-        SecretKeySpec.$init.overload("[B", "java.lang.String").implementation = function (key, algo) {
+        var SecretKeySpec = Java.use('javax.crypto.spec.SecretKeySpec');
+        var keyInit = SecretKeySpec.$init.overload('[B', 'java.lang.String');
+        keyInit.implementation = function (key, algorithm) {
             send({
-                type: "crypto",
-                op: "key_created",
-                algorithm: algo,
-                key_len: key.length,
-                key_hex: _bytesToHex(key, 64),
-                stack: _shortStack(),
+                type: 'crypto',
+                op: 'key_created',
+                algorithm: String(algorithm),
+                key_length: key ? key.length : 0,
+                stack: stack(),
             });
-            return this.$init(key, algo);
+            return keyInit.call(this, key, algorithm);
         };
-        send({ type: "hook", target: "SecretKeySpec", status: "monitoring" });
-    } catch (e) {}
+    } catch (error) {
+        send({ type: 'coverage', target: 'SecretKeySpec', status: 'unavailable' });
+    }
 
-    // 3. MessageDigest — track hashing
     try {
-        var MessageDigest = Java.use("java.security.MessageDigest");
-        MessageDigest.digest.overload("[B").implementation = function (input) {
-            var result = this.digest(input);
+        var MessageDigest = Java.use('java.security.MessageDigest');
+        var digest = MessageDigest.digest.overload('[B');
+        digest.implementation = function (input) {
+            var result = digest.call(this, input);
             send({
-                type: "crypto",
-                op: "hash",
-                algorithm: this.getAlgorithm(),
-                input_len: input.length,
-                input_preview: _bytesToUtf8(input, 128),
-                hash_hex: _bytesToHex(result, 64),
+                type: 'crypto',
+                op: 'digest',
+                algorithm: String(this.getAlgorithm()),
+                input_length: input ? input.length : 0,
+                output_length: result ? result.length : 0,
             });
             return result;
         };
-    } catch (e) {}
+    } catch (error) {
+        send({ type: 'coverage', target: 'MessageDigest.digest', status: 'unavailable' });
+    }
 
-    // 4. Mac — HMAC operations
     try {
-        var Mac = Java.use("javax.crypto.Mac");
-        Mac.doFinal.overload("[B").implementation = function (input) {
-            var result = this.doFinal(input);
+        var Mac = Java.use('javax.crypto.Mac');
+        var macFinal = Mac.doFinal.overload('[B');
+        macFinal.implementation = function (input) {
+            var result = macFinal.call(this, input);
             send({
-                type: "crypto",
-                op: "hmac",
-                algorithm: this.getAlgorithm(),
-                input_preview: _bytesToUtf8(input, 128),
-                mac_hex: _bytesToHex(result, 64),
+                type: 'crypto',
+                op: 'mac',
+                algorithm: String(this.getAlgorithm()),
+                input_length: input ? input.length : 0,
+                output_length: result ? result.length : 0,
             });
             return result;
         };
-    } catch (e) {}
+    } catch (error) {
+        send({ type: 'coverage', target: 'Mac.doFinal', status: 'unavailable' });
+    }
 
-    // 5. IvParameterSpec — track IVs (static IVs = vuln)
     try {
-        var IvParameterSpec = Java.use("javax.crypto.spec.IvParameterSpec");
-        IvParameterSpec.$init.overload("[B").implementation = function (iv) {
+        var IvParameterSpec = Java.use('javax.crypto.spec.IvParameterSpec');
+        var ivInit = IvParameterSpec.$init.overload('[B');
+        ivInit.implementation = function (iv) {
             send({
-                type: "crypto",
-                op: "iv_created",
-                iv_hex: _bytesToHex(iv, 32),
-                stack: _shortStack(),
+                type: 'crypto',
+                op: 'iv_created',
+                iv_length: iv ? iv.length : 0,
+                stack: stack(),
             });
-            return this.$init(iv);
+            return ivInit.call(this, iv);
         };
-    } catch (e) {}
-
-    function _bytesToHex(arr, maxLen) {
-        var hex = "";
-        var len = Math.min(arr.length, maxLen || 64);
-        for (var i = 0; i < len; i++) {
-            var b = (arr[i] & 0xff).toString(16);
-            hex += b.length === 1 ? "0" + b : b;
-        }
-        if (arr.length > len) hex += "...";
-        return hex;
+    } catch (error) {
+        send({ type: 'coverage', target: 'IvParameterSpec', status: 'unavailable' });
     }
 
-    function _bytesToUtf8(arr, maxLen) {
-        try {
-            var s = Java.use("java.lang.String").$new(arr, "UTF-8");
-            if (s.length() > maxLen) return s.substring(0, maxLen) + "...";
-            return s;
-        } catch (e) {
-            return "(binary)";
-        }
-    }
-
-    function _shortStack() {
-        var stack = Java.use("java.lang.Thread").currentThread().getStackTrace();
-        var frames = [];
-        for (var i = 3; i < Math.min(stack.length, 8); i++) {
-            var f = stack[i].toString();
-            if (f.indexOf("frida") === -1 && f.indexOf("dalvik") === -1) {
-                frames.push(f);
-            }
-        }
-        return frames.join(" < ");
-    }
-
-    send({ type: "status", script: "crypto_monitor", status: "loaded" });
+    send({ type: 'status', script: 'crypto_monitor', status: 'loaded' });
 });

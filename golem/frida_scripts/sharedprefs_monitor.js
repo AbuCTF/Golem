@@ -1,131 +1,104 @@
-/*
- * SharedPreferences monitor — logs reads and writes to SharedPreferences.
- * Finds hardcoded tokens, auth state, feature flags, and sensitive data stored insecurely.
- */
+'use strict';
 
 Java.perform(function () {
-    // SharedPreferencesImpl — the actual implementation class
-    try {
-        var SharedPreferencesImpl = Java.use("android.app.SharedPreferencesImpl");
-
-        // getString
-        SharedPreferencesImpl.getString.implementation = function (key, defValue) {
-            var result = this.getString(key, defValue);
-            if (_isInteresting(key, result)) {
-                send({
-                    type: "sharedprefs",
-                    op: "getString",
-                    file: this.mFile.value.getName(),
-                    key: key,
-                    value: result ? result.substring(0, 500) : null,
-                });
-            }
-            return result;
-        };
-
-        // getInt
-        SharedPreferencesImpl.getInt.implementation = function (key, defValue) {
-            var result = this.getInt(key, defValue);
-            if (_isInteresting(key, null)) {
-                send({
-                    type: "sharedprefs",
-                    op: "getInt",
-                    file: this.mFile.value.getName(),
-                    key: key,
-                    value: result,
-                });
-            }
-            return result;
-        };
-
-        // getBoolean
-        SharedPreferencesImpl.getBoolean.implementation = function (key, defValue) {
-            var result = this.getBoolean(key, defValue);
-            if (_isInteresting(key, null)) {
-                send({
-                    type: "sharedprefs",
-                    op: "getBoolean",
-                    file: this.mFile.value.getName(),
-                    key: key,
-                    value: result,
-                });
-            }
-            return result;
-        };
-
-        send({ type: "hook", target: "SharedPreferencesImpl.get*", status: "monitoring" });
-    } catch (e) {}
-
-    // Editor — track writes
-    try {
-        var Editor = Java.use("android.app.SharedPreferencesImpl$EditorImpl");
-
-        Editor.putString.implementation = function (key, value) {
-            send({
-                type: "sharedprefs",
-                op: "putString",
-                key: key,
-                value: value ? value.substring(0, 500) : null,
-            });
-            return this.putString(key, value);
-        };
-
-        Editor.putBoolean.implementation = function (key, value) {
-            if (_isInteresting(key, null)) {
-                send({
-                    type: "sharedprefs",
-                    op: "putBoolean",
-                    key: key,
-                    value: value,
-                });
-            }
-            return this.putBoolean(key, value);
-        };
-
-        Editor.putInt.implementation = function (key, value) {
-            if (_isInteresting(key, null)) {
-                send({
-                    type: "sharedprefs",
-                    op: "putInt",
-                    key: key,
-                    value: value,
-                });
-            }
-            return this.putInt(key, value);
-        };
-
-        Editor.remove.implementation = function (key) {
-            send({
-                type: "sharedprefs",
-                op: "remove",
-                key: key,
-            });
-            return this.remove(key);
-        };
-
-        send({ type: "hook", target: "SharedPreferencesImpl$EditorImpl.put*", status: "monitoring" });
-    } catch (e) {}
-
-    var INTERESTING_KEYS = [
-        "token", "auth", "session", "cookie", "password", "secret",
-        "key", "api", "jwt", "bearer", "refresh", "access",
-        "user", "email", "phone", "account", "login", "credential",
-        "flag", "feature", "debug", "admin", "premium", "pro",
-        "pin", "otp", "2fa", "mfa",
+    var interesting = [
+        'token', 'auth', 'session', 'cookie', 'password', 'secret', 'key', 'api',
+        'jwt', 'bearer', 'refresh', 'access', 'user', 'email', 'phone', 'account',
+        'login', 'credential', 'flag', 'feature', 'debug', 'admin', 'premium',
+        'pro', 'pin', 'otp', '2fa', 'mfa',
     ];
 
-    function _isInteresting(key, value) {
+    function isInteresting(key, value) {
         if (!key) return false;
-        var lower = key.toLowerCase();
-        for (var i = 0; i < INTERESTING_KEYS.length; i++) {
-            if (lower.indexOf(INTERESTING_KEYS[i]) !== -1) return true;
+        var lower = String(key).toLowerCase();
+        for (var i = 0; i < interesting.length; i++) {
+            if (lower.indexOf(interesting[i]) !== -1) return true;
         }
-        if (value && typeof value === "string") {
-            if (value.length > 20 && /^[A-Za-z0-9+/=_-]+$/.test(value)) return true;
-            if (value.indexOf("eyJ") === 0) return true; // JWT
-        }
-        return false;
+        return typeof value === 'string' && (value.indexOf('eyJ') === 0 || value.length > 40);
     }
 
-    send({ type: "status", script: "sharedprefs_monitor", status: "loaded" });
+    function valueShape(value) {
+        if (value === null || value === undefined) return { value_type: 'null', value_length: 0 };
+        var text = String(value);
+        return {
+            value_type: typeof value,
+            value_length: text.length,
+            jwt_like: text.indexOf('eyJ') === 0,
+        };
+    }
+
+    try {
+        var Preferences = Java.use('android.app.SharedPreferencesImpl');
+        var getString = Preferences.getString.overload('java.lang.String', 'java.lang.String');
+        getString.implementation = function (key, defaultValue) {
+            var result = getString.call(this, key, defaultValue);
+            if (isInteresting(key, result)) {
+                var event = valueShape(result);
+                event.type = 'sharedprefs';
+                event.op = 'getString';
+                event.file = String(this.mFile.value.getName());
+                event.key = String(key).substring(0, 200);
+                send(event);
+            }
+            return result;
+        };
+        var getInt = Preferences.getInt.overload('java.lang.String', 'int');
+        getInt.implementation = function (key, defaultValue) {
+            var result = getInt.call(this, key, defaultValue);
+            if (isInteresting(key, null)) {
+                send({ type: 'sharedprefs', op: 'getInt', key: String(key).substring(0, 200) });
+            }
+            return result;
+        };
+        var getBoolean = Preferences.getBoolean.overload('java.lang.String', 'boolean');
+        getBoolean.implementation = function (key, defaultValue) {
+            var result = getBoolean.call(this, key, defaultValue);
+            if (isInteresting(key, null)) {
+                send({ type: 'sharedprefs', op: 'getBoolean', key: String(key).substring(0, 200) });
+            }
+            return result;
+        };
+    } catch (error) {
+        send({ type: 'coverage', target: 'SharedPreferencesImpl.get', status: 'unavailable' });
+    }
+
+    try {
+        var Editor = Java.use('android.app.SharedPreferencesImpl$EditorImpl');
+        var putString = Editor.putString.overload('java.lang.String', 'java.lang.String');
+        putString.implementation = function (key, value) {
+            if (isInteresting(key, value)) {
+                var event = valueShape(value);
+                event.type = 'sharedprefs';
+                event.op = 'putString';
+                event.key = String(key).substring(0, 200);
+                send(event);
+            }
+            return putString.call(this, key, value);
+        };
+        var putBoolean = Editor.putBoolean.overload('java.lang.String', 'boolean');
+        putBoolean.implementation = function (key, value) {
+            if (isInteresting(key, null)) {
+                send({ type: 'sharedprefs', op: 'putBoolean', key: String(key).substring(0, 200) });
+            }
+            return putBoolean.call(this, key, value);
+        };
+        var putInt = Editor.putInt.overload('java.lang.String', 'int');
+        putInt.implementation = function (key, value) {
+            if (isInteresting(key, null)) {
+                send({ type: 'sharedprefs', op: 'putInt', key: String(key).substring(0, 200) });
+            }
+            return putInt.call(this, key, value);
+        };
+        var remove = Editor.remove.overload('java.lang.String');
+        remove.implementation = function (key) {
+            if (isInteresting(key, null)) {
+                send({ type: 'sharedprefs', op: 'remove', key: String(key).substring(0, 200) });
+            }
+            return remove.call(this, key);
+        };
+    } catch (error) {
+        send({ type: 'coverage', target: 'SharedPreferencesImpl.Editor', status: 'unavailable' });
+    }
+
+    send({ type: 'status', script: 'sharedprefs_monitor', status: 'loaded' });
 });

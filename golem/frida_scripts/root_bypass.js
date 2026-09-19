@@ -30,8 +30,8 @@ Java.perform(function () {
     // 1. File.exists — hide root files (chains with any existing hook)
     try {
         var File = Java.use("java.io.File");
-        var prevExists = File.exists.implementation;
-        File.exists.implementation = function () {
+        var fileExists = File.exists.overload();
+        fileExists.implementation = function () {
             var path = this.getAbsolutePath();
             for (var i = 0; i < SU_PATHS.length; i++) {
                 if (path === SU_PATHS[i]) return false;
@@ -40,7 +40,7 @@ Java.perform(function () {
                 if (path === ROOT_FILES[i]) return false;
             }
             if (path.indexOf("magisk") !== -1 || path.indexOf("supersu") !== -1) return false;
-            return prevExists ? prevExists.call(this) : this.exists.call(this);
+            return fileExists.call(this);
         };
         send({ type: "hook", target: "File.exists", status: "filtering root paths (chained)" });
     } catch (e) {}

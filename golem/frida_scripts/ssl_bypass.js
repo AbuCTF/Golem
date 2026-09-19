@@ -32,12 +32,14 @@ Java.perform(function () {
     // 3. SSLContext.init — inject our permissive TrustManager
     try {
         var SSLContext = Java.use("javax.net.ssl.SSLContext");
-        SSLContext.init.overload(
+        var sslInit = SSLContext.init.overload(
             "[Ljavax.net.ssl.KeyManager;",
             "[Ljavax.net.ssl.TrustManager;",
             "java.security.SecureRandom"
-        ).implementation = function (km, tm, sr) {
-            this.init(km, null, sr);
+        );
+        sslInit.implementation = function (km, tm, sr) {
+            var managers = Java.array("javax.net.ssl.TrustManager", [TrustManager.$new()]);
+            sslInit.call(this, km, managers, sr);
             send({ type: "hook", target: "SSLContext.init", status: "bypassed" });
         };
     } catch (e) {}

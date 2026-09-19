@@ -389,22 +389,77 @@ class FridaBridge:
 
     async def load_scripts(self, *names: str) -> list[ScriptHandle]:
         """Load multiple scripts by name."""
-        handles = []
+        if len(names) < 2:
+            return [await self.load_script(name) for name in names]
+        if len(set(names)) != len(names):
+            raise GolemError("frida_script_duplicate", "script names must be unique")
+        if not self._session:
+            raise RuntimeError("not attached to any process")
+
+        sections = []
         for name in names:
-            h = await self.load_script(name)
-            handles.append(h)
+            script_path = config.FRIDA_SCRIPTS_DIR / f"{name}.js"
+            if not script_path.is_file():
+                raise FileNotFoundError(f"script not found: {script_path}")
+            tag = json.dumps(name)
+            sections.append(
+                "(function (send) {\n"
+                + script_path.read_text()
+                + "\n})(function (payload, data) {\n"
+                + "  if (payload && typeof payload === 'object') "
+                + f"payload.__golem_script = {tag};\n"
+                + "  globalThis.send(payload, data);\n"
+                + "});\n"
+            )
+        bundle_name = "bundle-" + "-".join(names)
+        source = await self._bridge_aware_source(bundle_name, "\n".join(sections))
+        script = self._session.create_script(source)
+        handles = [ScriptHandle(name=name, script=script) for name in names]
+        for handle in handles:
+            self._scripts[handle.name] = handle
+
+        def on_msg(message, data):
+            route = names[0]
+            if message.get("type") == "send":
+                payload = message.get("payload")
+                if isinstance(payload, dict):
+                    tagged = payload.pop("__golem_script", None)
+                    if tagged in names:
+                        route = tagged
+            self._handle_message(route, message, data)
+
+        script.on("message", on_msg)
+        await asyncio.get_running_loop().run_in_executor(None, script.load)
+        await asyncio.sleep(0.1)
+        failures = [handle for handle in handles if handle.errors]
+        if failures:
+            details = failures[-1].errors[-1]
+            await self.unload_script(names[0])
+            raise GolemError(
+                "frida_script_failed",
+                f"Frida rejected script bundle: {details.get('description', 'unknown script error')}",
+                context={"scripts": list(names), "error": details},
+            )
+        log.info("loaded frida scripts %s as one agent", ", ".join(names))
         return handles
 
     async def unload_script(self, name: str) -> None:
         """Unload a script by name."""
-        handle = self._scripts.pop(name, None)
+        handle = self._scripts.get(name)
         if handle and handle.script:
+            related = [
+                key for key, item in self._scripts.items()
+                if item.script is handle.script
+            ]
             try:
                 handle.script.unload()
             except Exception as exc:  # noqa: BLE001 - unloading a detached script is harmless
                 log.debug("could not unload Frida script %s: %s", name, exc)
-            handle.active = False
-            log.info("unloaded frida script '%s'", name)
+            for key in related:
+                item = self._scripts.pop(key, None)
+                if item:
+                    item.active = False
+            log.info("unloaded frida script%s '%s'", "s" if len(related) > 1 else "", ", ".join(related))
 
     async def run_snippet(self, js: str) -> Any:
         """Run a one-off JS snippet in the current session."""
@@ -516,12 +571,16 @@ class FridaBridge:
         self._session = None
         for handle in self._scripts.values():
             handle.active = False
+        crash_text = str(crash) if crash else None
         entry = {
             "script": "frida",
             "payload": {
                 "type": "detached",
                 "reason": str(reason),
-                "crash": str(crash) if crash else None,
+                "crash": _truncate(crash_text, 8192) if crash_text else None,
+                "crash_truncated": bool(crash_text and len(crash_text) > 8192),
+                "crash_sha256": hashlib.sha256(crash_text.encode()).hexdigest()
+                if crash_text else None,
             },
         }
         entry["event"] = runtime_event(

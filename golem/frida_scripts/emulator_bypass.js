@@ -94,8 +94,8 @@ Java.perform(function () {
     // 5. File checks — hide emulator-specific files (chains with any existing hook)
     try {
         var File = Java.use("java.io.File");
-        var prevExists = File.exists.implementation;
-        File.exists.implementation = function () {
+        var fileExists = File.exists.overload();
+        fileExists.implementation = function () {
             var path = this.getAbsolutePath();
             var emuFiles = [
                 "/dev/socket/qemud", "/dev/qemu_pipe",
@@ -106,7 +106,7 @@ Java.perform(function () {
             for (var i = 0; i < emuFiles.length; i++) {
                 if (path === emuFiles[i]) return false;
             }
-            return prevExists ? prevExists.call(this) : this.exists.call(this);
+            return fileExists.call(this);
         };
     } catch (e) {}
 
