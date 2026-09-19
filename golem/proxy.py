@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import threading
 import time
 from dataclasses import dataclass, field
@@ -63,12 +64,19 @@ class CapturedFlow:
 class GolemAddon:
     """mitmproxy addon that captures traffic and applies filters."""
 
-    def __init__(self, *, on_flow: Callable | None = None, filters: list[str] | None = None):
+    def __init__(self, *, on_flow: Callable | None = None,
+                 filters: list[str] | None = None,
+                 on_ready: Callable | None = None):
         self.flows: list[CapturedFlow] = []
         self._on_flow = on_flow
         self._filters = filters or []
+        self._on_ready = on_ready
         self._max_flows = 10000
         self._paused = False
+
+    def running(self):
+        if self._on_ready:
+            self._on_ready()
 
     def response(self, flow):
         if self._paused:
@@ -145,6 +153,7 @@ class ProxyServer:
         self._thread: threading.Thread | None = None
         self._running = False
         self._start_error: Exception | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self, *, filters: list[str] | None = None,
                     on_flow: Callable | None = None,
@@ -154,7 +163,14 @@ class ProxyServer:
             log.info("proxy already running on %s:%d", self.host, self.port)
             return
 
-        self.addon = GolemAddon(on_flow=on_flow, filters=filters)
+        def mark_ready():
+            self._running = True
+
+        self.addon = GolemAddon(
+            on_flow=on_flow,
+            filters=filters,
+            on_ready=mark_ready,
+        )
         _ignore = ignore_hosts if ignore_hosts is not None else PROXY_IGNORE_HOSTS
         self._start_error = None
 
@@ -162,22 +178,32 @@ class ProxyServer:
             from mitmproxy.options import Options
             from mitmproxy.tools.dump import DumpMaster
 
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
             try:
                 opts = Options(
                     listen_host=self.host,
                     listen_port=self.port,
                     ignore_hosts=_ignore,
                 )
-                self._master = DumpMaster(opts)
+                self._master = DumpMaster(
+                    opts,
+                    loop=loop,
+                    with_termlog=False,
+                    with_dumper=False,
+                )
                 self._master.addons.add(self.addon)
                 log.info("proxy starting on %s:%d (ignoring %d host patterns)", self.host, self.port, len(_ignore))
-                self._running = True
-                self._master.run()
+                loop.run_until_complete(self._master.run())
             except Exception as e:
                 self._start_error = e
                 log.error("proxy thread failed: %s", e)
             finally:
                 self._running = False
+                self._master = None
+                self._loop = None
+                loop.close()
 
         self._thread = threading.Thread(target=_run, daemon=True, name="golem-proxy")
         self._thread.start()
@@ -196,10 +222,10 @@ class ProxyServer:
     async def stop(self) -> None:
         if self._master:
             self._master.shutdown()
-            self._master = None
-        self._running = False
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
+        self._master = None
+        self._running = False
         self._thread = None
         log.info("proxy stopped")
 
@@ -255,7 +281,12 @@ async def install_ca_cert(serial: str, cert_path: Path | None = None) -> str:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate()
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return "", f"adb {' '.join(args)} timed out", 124
         return out.decode(), err.decode(), proc.returncode
 
     root_out, root_err, root_rc = await _adb("root")
@@ -285,6 +316,7 @@ async def install_ca_cert(serial: str, cert_path: Path | None = None) -> str:
             result = await _install_apex_cert(serial, dest_name, apex_certs, staging, _adb)
             if result:
                 return result
+            raise RuntimeError("CA cert install failed in the Android Conscrypt APEX")
 
     # Try remount for persistent install + immediate overlay
     _, remount_err, remount_rc = await _adb("remount")
@@ -320,12 +352,13 @@ async def install_ca_cert(serial: str, cert_path: Path | None = None) -> str:
 
 
 async def _install_apex_cert(serial, dest_name, apex_certs, staging, _adb) -> str | None:
-    """Install cert into APEX conscrypt cert store (Android 14+).
-
-    Uses nsenter into init's mount namespace so the overlay is visible to all
-    processes, then restarts Zygote so new app processes inherit the mount.
-    """
+    """Install a certificate in the Android 14+ Conscrypt APEX."""
     log.info("Android 14+ detected — installing into APEX conscrypt")
+
+    label_out, _, _ = await _adb("shell", "ls", "-Zd", apex_certs)
+    directory_label = label_out.split(maxsplit=1)[0] if label_out else ""
+    if ":object_r:" not in directory_label:
+        raise RuntimeError(f"could not read the SELinux label for {apex_certs}")
 
     await _adb("shell", "rm", "-rf", staging)
     await _adb("shell", "mkdir", "-p", staging)
@@ -333,44 +366,75 @@ async def _install_apex_cert(serial, dest_name, apex_certs, staging, _adb) -> st
     await _adb("shell", "cp", f"/data/local/tmp/{dest_name}", f"{staging}/{dest_name}")
     await _adb("shell", "chmod", "644", f"{staging}/{dest_name}")
 
-    mount_cmds = [
+    mount_cmd = " && ".join([
         f"mount -t tmpfs tmpfs {apex_certs}",
+        f"chown root:root {apex_certs}",
+        f"chmod 755 {apex_certs}",
+        f"chcon {directory_label} {apex_certs}",
         f"cp {staging}/* {apex_certs}/",
+        f"chown root:root {apex_certs}/*",
         f"chmod 644 {apex_certs}/*",
         f"chcon u:object_r:system_file:s0 {apex_certs}/*",
-    ]
-
-    # try nsenter (global mount namespace)
-    for cmd in mount_cmds:
-        await _adb("shell", "nsenter", "--mount=/proc/1/ns/mnt", "--", "sh", "-c", cmd)
+    ])
+    _, mount_err, mount_rc = await _adb(
+        "shell", "nsenter", "--mount=/proc/1/ns/mnt", "--", "sh", "-c",
+        shlex.quote(mount_cmd),
+    )
 
     out, _, _ = await _adb("shell", "ls", f"{apex_certs}/{dest_name}")
-    if dest_name not in out:
-        # fallback: direct mount
+    label_out, _, _ = await _adb("shell", "ls", "-Zd", apex_certs)
+    if mount_rc != 0 or dest_name not in out or directory_label not in label_out:
+        await _adb(
+            "shell", "nsenter", "--mount=/proc/1/ns/mnt", "--", "umount", apex_certs,
+        )
         log.info("nsenter failed, trying direct APEX mount")
-        await _adb("shell", "mount", "-t", "tmpfs", "tmpfs", apex_certs)
-        await _adb("shell", "cp", staging + "/*", apex_certs + "/")
-        await _adb("shell", "chmod", "644", apex_certs + "/*")
-        await _adb("shell", "chcon", "u:object_r:system_file:s0", apex_certs + "/*")
+        direct_cmd = mount_cmd
+        _, direct_err, direct_rc = await _adb(
+            "shell", "sh", "-c", shlex.quote(direct_cmd),
+        )
 
         out, _, _ = await _adb("shell", "ls", f"{apex_certs}/{dest_name}")
-        if dest_name not in out:
+        label_out, _, _ = await _adb("shell", "ls", "-Zd", apex_certs)
+        if direct_rc != 0 or dest_name not in out or directory_label not in label_out:
+            log.warning(
+                "APEX overlay failed: %s%s",
+                mount_err.strip(),
+                direct_err.strip(),
+            )
+            await _adb("shell", "umount", apex_certs)
             return None
 
     log.info("APEX overlay mounted — restarting Zygote to apply")
     await _adb("shell", "setprop", "ctl.restart", "zygote")
 
-    # wait for framework to recover
+    required_services = ("activity", "package", "accessibility", "window")
+    stable_rounds = 0
     for _ in range(60):
         await asyncio.sleep(2)
         boot_out, _, _ = await _adb("shell", "getprop", "sys.boot_completed")
-        svc_out, _, _ = await _adb("shell", "service", "check", "activity")
-        if boot_out.strip() == "1" and "found" in svc_out:
-            log.info("framework recovered after Zygote restart")
-            return "apex"
+        checks = [
+            await _adb("shell", "service", "check", service)
+            for service in required_services
+        ]
+        services_ready = all(": found" in output for output, _, _ in checks)
+        if boot_out.strip() == "1" and services_ready:
+            stable_rounds += 1
+            if stable_rounds == 3:
+                log.info("framework recovered after Zygote restart")
+                return "apex"
+        else:
+            stable_rounds = 0
 
-    log.warning("framework slow to recover after Zygote restart — cert installed but apps may need manual restart")
-    return "apex"
+    await _adb(
+        "shell", "nsenter", "--mount=/proc/1/ns/mnt", "--", "umount", apex_certs,
+    )
+    await _adb("shell", "umount", apex_certs)
+    await _adb("shell", "setprop", "ctl.restart", "zygote")
+
+    raise RuntimeError(
+        "Android framework did not stabilize after the APEX certificate install; "
+        "the overlay was removed"
+    )
 
 
 async def inject_cert_into_apps(serial: str, cert_path: Path | None = None) -> int:
