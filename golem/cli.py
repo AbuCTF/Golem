@@ -73,6 +73,7 @@ analysis:
   scope           apply or inspect a machine-enforced session scope policy
   ipc             build or run a policy-gated cross-UID IPC probe
   api-diff        validate or run a policy-gated local API differential plan
+  atlas           retrieve exploit patterns and validate reproduction manifests
   benchmark       build, run, validate, verify, collect, or privately score offline benchmarks
 
 daemon:
@@ -360,6 +361,29 @@ def main():
         if action == "run":
             p_action.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
         p_action.add_argument("--json", action="store_true")
+
+    # data-only exploit-pattern retrieval and reproduction contracts
+    p = sub.add_parser("atlas")
+    p.add_argument(
+        "--directory",
+        help="optional non-recursive directory of strict pattern JSON files",
+    )
+    p_atlas = p.add_subparsers(dest="atlas_cmd", required=True)
+    p_atlas.add_parser("summary")
+    p_atlas_search = p_atlas.add_parser("search")
+    p_atlas_search.add_argument("query", nargs="?", default="")
+    p_atlas_search.add_argument("--surface", action="append", default=[])
+    p_atlas_search.add_argument("--attacker")
+    p_atlas_search.add_argument("--limit", type=int, default=8)
+    p_atlas_show = p_atlas.add_parser("show")
+    p_atlas_show.add_argument("pattern_id")
+    p_atlas_gaps = p_atlas.add_parser("gaps")
+    p_atlas_gaps.add_argument("--capability", action="append")
+    p_atlas_gaps.add_argument("--pattern", action="append", default=[])
+    p_atlas_validate_pattern = p_atlas.add_parser("validate-pattern")
+    p_atlas_validate_pattern.add_argument("document")
+    p_atlas_validate_reproduction = p_atlas.add_parser("validate-reproduction")
+    p_atlas_validate_reproduction.add_argument("document")
 
     # offline benchmark contracts and evaluator
     p = sub.add_parser("benchmark")
@@ -696,6 +720,86 @@ async def _run(args):
             else f"{plan.id}: compared {len(plan.cases)} case(s) "
                  f"(evidence={payload.get('evidence_id', 'none')}, verdict=unassessed)"
         ))
+        return
+
+    if args.command == "atlas":
+        from pathlib import Path
+
+        from golem.atlas import (
+            GOLEM_SUPPORTED_CAPABILITIES,
+            MAX_DOCUMENT_BYTES,
+            ExploitAtlas,
+            ExploitPattern,
+            ReproductionManifest,
+            load_pattern_directory,
+        )
+        from golem.atlas_seed import builtin_patterns
+        from golem.errors import GolemError
+
+        def read_atlas_document(filename: str) -> bytes:
+            supplied = Path(filename).expanduser()
+            if supplied.is_symlink():
+                raise GolemError(
+                    "atlas_document_invalid",
+                    "atlas document must be a regular non-symlink JSON file",
+                )
+            path = supplied.resolve()
+            if not path.is_file() or path.stat().st_size > MAX_DOCUMENT_BYTES:
+                raise GolemError(
+                    "atlas_document_invalid",
+                    "atlas document must be a regular JSON file no larger than 256 KiB",
+                )
+            return path.read_bytes()
+
+        action = args.atlas_cmd
+        if action == "validate-pattern":
+            pattern = ExploitPattern.parse(read_atlas_document(args.document))
+            payload = {
+                "validated": True,
+                "executed": False,
+                "pattern": pattern.card(),
+                "verdict": None,
+            }
+        elif action == "validate-reproduction":
+            manifest = ReproductionManifest.parse(read_atlas_document(args.document))
+            payload = {
+                "validated": True,
+                "executed": False,
+                "reproduction_id": manifest.id,
+                "finding_id": manifest.finding_id,
+                "sha256": manifest.digest,
+                "patterns": list(manifest.pattern_ids),
+                "artifacts": len(manifest.artifacts),
+                "verdict": None,
+            }
+        else:
+            patterns = list(builtin_patterns())
+            if args.directory:
+                patterns.extend(load_pattern_directory(args.directory))
+            atlas = ExploitAtlas(patterns)
+            if action == "summary":
+                payload = atlas.summary()
+            elif action == "search":
+                payload = atlas.search(
+                    args.query,
+                    surfaces=args.surface,
+                    attacker_model=args.attacker,
+                    limit=args.limit,
+                )
+            elif action == "show":
+                payload = atlas.get(args.pattern_id).to_dict()
+            elif action == "gaps":
+                capabilities = (
+                    args.capability
+                    if args.capability is not None
+                    else GOLEM_SUPPORTED_CAPABILITIES
+                )
+                payload = atlas.gaps(capabilities, pattern_ids=args.pattern)
+            else:
+                raise GolemError(
+                    "atlas_action_invalid", f"unknown atlas action: {action}"
+                )
+        print(json.dumps(payload, indent=2))
         return
 
     if args.command == "benchmark":

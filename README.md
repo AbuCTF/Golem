@@ -264,8 +264,9 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Cross-UID IPC** | Typed Activity, Service, Receiver, and read-only Provider probes from a separate unprivileged app identity |
 | **Multi-session** | Parallel observe/screenshot/action, SessionGroup, cross-account testing |
 | **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
+| **Exploit atlas** | Bounded source-attributed Android attack patterns, capability-gap analysis, reviewed local extensions, and hash-bound reproduction manifests without automatic verdicts |
 | **Offline benchmarks** | Deterministic public Android reference corpus, bounded APK inventory and observation adapters, closed trusted-adapter runs, hash-bound provenance, private deterministic scoring, parent deduplication, and evidence-backed chains |
-| **MCP server** | 48 acquisition, analysis, experiment, benchmark, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
+| **MCP server** | 49 acquisition, analysis, exploit-atlas, experiment, benchmark, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
 | **JSON-RPC daemon** | Local Unix socket server (loopback TCP fallback on Windows) for persistent session management |
 | **BBP bridge** | GolemHuntSession for bug-bounty harness integration |
 

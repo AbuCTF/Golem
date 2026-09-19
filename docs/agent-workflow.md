@@ -182,6 +182,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_target_prepare`
 - `golem_experiment`
 - `golem_research_graph`
+- `golem_exploit_atlas`
 - `golem_scope_policy`
 - `golem_ipc_probe`
 - `golem_api_diff`
@@ -230,3 +231,10 @@ inspect, verify, or collect a previously prepared trusted offline benchmark
 run. The MCP surface cannot execute adapters, accept ground truth, score a run,
 or produce a vulnerability verdict. Private evaluation is an explicit offline
 CLI step. See [Offline Android security benchmarks](benchmark.md).
+
+Use `golem_exploit_atlas` for bounded pattern retrieval before forming a
+hypothesis and for capability-gap analysis before starting an experiment. A
+pattern match is context, not evidence, and the tool always returns a neutral
+verdict. Once a real finding has proven and control experiments, validate its
+hash-bound data-only reproduction manifest with `validate_reproduction`. See
+[Android exploit atlas and reproduction contract](exploit-atlas.md).

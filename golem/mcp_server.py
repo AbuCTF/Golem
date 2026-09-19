@@ -172,6 +172,53 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_exploit_atlas",
+                description="Retrieve bounded, source-attributed Android exploit patterns, inspect current Golem capability gaps, or validate strict data-only pattern and reproduction manifests. This tool neither executes a reproduction nor returns a vulnerability verdict.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "summary",
+                                "search",
+                                "show",
+                                "gaps",
+                                "validate_pattern",
+                                "validate_reproduction",
+                            ],
+                        },
+                        "query": {"type": "string", "maxLength": 500},
+                        "surfaces": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 16,
+                        },
+                        "attacker_model": {"type": "string"},
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "default": 8,
+                        },
+                        "pattern_id": {"type": "string"},
+                        "pattern_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 32,
+                        },
+                        "capabilities": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 32,
+                        },
+                        "document": {"type": "object"},
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
                 name="golem_scope_policy",
                 description="Inspect or preflight a machine-enforced scope policy. Policy installation is deliberately excluded from the agent-facing MCP surface. Once a human applies a policy, consequential Session operations share the same gate.",
                 inputSchema={
@@ -872,6 +919,63 @@ def create_mcp_server():
                         f"unknown research graph action: {action}",
                     )
                 return [TextContent(type="text", text=json.dumps(payload, indent=2, default=str))]
+
+            if name == "golem_exploit_atlas":
+                from golem.atlas import (
+                    GOLEM_SUPPORTED_CAPABILITIES,
+                    ExploitPattern,
+                    ReproductionManifest,
+                )
+                from golem.atlas_seed import builtin_atlas
+                from golem.errors import GolemError
+
+                action = arguments["action"]
+                atlas = builtin_atlas()
+                if action == "summary":
+                    payload = atlas.summary()
+                elif action == "search":
+                    payload = atlas.search(
+                        arguments.get("query", ""),
+                        surfaces=arguments.get("surfaces", []),
+                        attacker_model=arguments.get("attacker_model"),
+                        limit=arguments.get("limit", 8),
+                    )
+                elif action == "show":
+                    payload = atlas.get(arguments.get("pattern_id", "")).to_dict()
+                elif action == "gaps":
+                    payload = atlas.gaps(
+                        arguments.get("capabilities", GOLEM_SUPPORTED_CAPABILITIES),
+                        pattern_ids=arguments.get("pattern_ids", []),
+                    )
+                elif action == "validate_pattern":
+                    pattern = ExploitPattern.from_dict(arguments.get("document"))
+                    payload = {
+                        "validated": True,
+                        "executed": False,
+                        "pattern": pattern.card(),
+                        "verdict": None,
+                    }
+                elif action == "validate_reproduction":
+                    manifest = ReproductionManifest.from_dict(arguments.get("document"))
+                    payload = {
+                        "validated": True,
+                        "executed": False,
+                        "reproduction_id": manifest.id,
+                        "finding_id": manifest.finding_id,
+                        "sha256": manifest.digest,
+                        "patterns": list(manifest.pattern_ids),
+                        "artifacts": len(manifest.artifacts),
+                        "verdict": None,
+                    }
+                else:
+                    raise GolemError(
+                        "atlas_action_invalid", f"unknown atlas action: {action}"
+                    )
+                return [
+                    TextContent(
+                        type="text", text=json.dumps(payload, indent=2, default=str)
+                    )
+                ]
 
             if name == "golem_scope_policy":
                 from golem import config

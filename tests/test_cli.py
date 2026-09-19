@@ -57,6 +57,31 @@ def test_api_diff_cli_validates_without_executing(tmp_path, monkeypatch, capsys)
     assert payload["executed"] is False
 
 
+def test_atlas_cli_retrieves_bounded_patterns_without_a_verdict(monkeypatch, capsys):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "golem",
+            "atlas",
+            "search",
+            "native bridge",
+            "--surface",
+            "webview",
+            "--limit",
+            "2",
+        ],
+    )
+
+    main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["returned"] == 1
+    assert payload["patterns"][0]["id"] == "android.webview-origin-to-native-bridge"
+    assert payload["verdict"] is None
+
+
+
 def test_benchmark_cli_validates_public_scenario_without_execution(tmp_path, monkeypatch, capsys):
     scenario = {
         "schema_version": 1,

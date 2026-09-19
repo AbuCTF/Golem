@@ -21,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 48
+    assert len(tools) == len(by_name) == 49
 
     expected = {
         "golem_doctor",
@@ -37,6 +37,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_frida_processes",
         "golem_experiment",
         "golem_research_graph",
+        "golem_exploit_atlas",
         "golem_scope_policy",
         "golem_ipc_probe",
         "golem_api_diff",
@@ -159,3 +160,40 @@ def test_mcp_benchmark_validates_public_scenario_without_truth_or_execution():
         return result.root.content[0].text
 
     assert "Additional properties are not allowed" in asyncio.run(refuse_truth())
+
+
+def test_mcp_atlas_search_and_gap_analysis_are_data_only():
+    async def call(arguments):
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](
+            CallToolRequest(
+                params={"name": "golem_exploit_atlas", "arguments": arguments}
+            )
+        )
+        return json.loads(result.root.content[0].text)
+
+    found = asyncio.run(
+        call(
+            {
+                "action": "search",
+                "query": "intent redirection",
+                "surfaces": ["activity"],
+            }
+        )
+    )
+    assert found["patterns"][0]["id"] == "android.intent-redirection"
+    assert found["verdict"] is None
+
+    gaps = asyncio.run(
+        call(
+            {
+                "action": "gaps",
+                "pattern_ids": ["android.dynamic-code-substitution"],
+            }
+        )
+    )
+    assert gaps["missing_capabilities"] == [
+        "dynamic_code_trace",
+        "state_differential",
+    ]
+    assert gaps["verdict"] is None

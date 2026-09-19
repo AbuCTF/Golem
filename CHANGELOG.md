@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added a strict, source-attributed Android exploit-pattern atlas with bounded deterministic retrieval and explicit capability-gap analysis.
+- Added hash-bound data-only reproduction manifests that require target, scope, proven experiment, control, and evidence references without executing recipes or issuing vulnerability verdicts.
+- Exposed safe atlas retrieval and validation through the CLI and MCP, with bounded non-symlink local pattern extensions limited to the CLI.
+
 ## v0.7.2 - 2026-09-19
 
 - Added deduplicated native-library extraction and ELF hardening analysis.
