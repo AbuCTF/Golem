@@ -128,6 +128,7 @@ def main():
     p = sub.add_parser("observe")
     p.add_argument("name")
     p.add_argument("--all", action="store_true", help="include non-interactive elements")
+    p.add_argument("--json", action="store_true", help="emit structured element state")
 
     # tap
     p = sub.add_parser("tap")
@@ -1287,7 +1288,10 @@ async def _run(args):
             session = await pool.get(args.name, launch=True)
             elements = await session.observe(interactive_only=not args.all)
             from golem.observe import format_elements
-            print(format_elements(elements))
+            if args.json:
+                print(json.dumps([element.to_dict() for element in elements], indent=2))
+            else:
+                print(format_elements(elements))
 
         elif cmd == "ui-map":
             from golem.ui_map import UIMapStore

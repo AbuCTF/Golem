@@ -30,6 +30,14 @@ from golem.runner import run
 
 log = logging.getLogger(__name__)
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_DISMISSIBLE_SYSTEM_UI_PACKAGES = {
+    "com.android.documentsui",
+    "com.android.intentresolver",
+    "com.android.permissioncontroller",
+    "com.android.systemui",
+    "com.google.android.documentsui",
+    "com.google.android.permissioncontroller",
+}
 
 
 class State(str, Enum):
@@ -586,9 +594,12 @@ class Session:
         """Press a key: back, home, enter, recent, volume_up, volume_down, etc."""
         self._require_active()
         current = self._d.app_current().get("package", "") or None
-        self._authorize("ui.press", "local_write", package=current)
+        if key == "back" and current in _DISMISSIBLE_SYSTEM_UI_PACKAGES:
+            self._authorize("ui.dismiss_system", "local_write")
+        else:
+            self._authorize("ui.press", "local_write", package=current)
         await self._u2_retry(self._d.press, key)
-        self.context.record_action("press", key=key)
+        self.context.record_action("press", key=key, package=current)
 
     async def swipe(self, direction: str = "up", *, scale: float = 0.6) -> None:
         """Swipe in a direction: up, down, left, right."""

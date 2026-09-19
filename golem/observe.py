@@ -30,6 +30,22 @@ class Element:
         l, t, r, b = self.bounds
         return ((l + r) // 2, (t + b) // 2)
 
+    def to_dict(self) -> dict:
+        return {
+            "index": self.idx,
+            "class": self.cls,
+            "text": self.text,
+            "resource_id": self.resource_id,
+            "content_description": self.content_desc,
+            "bounds": list(self.bounds),
+            "center": list(self.center),
+            "clickable": self.clickable,
+            "scrollable": self.scrollable,
+            "editable": self.editable,
+            "checked": self.checked,
+            "enabled": self.enabled,
+        }
+
     @property
     def short(self) -> str:
         label = self.text or self.content_desc or self.resource_id or self.cls.rsplit(".", 1)[-1]
@@ -43,6 +59,10 @@ class Element:
             flags.append("scroll")
         if self.editable:
             flags.append("edit")
+        if self.checked is not None:
+            flags.append("checked" if self.checked else "unchecked")
+        if not self.enabled:
+            flags.append("disabled")
         return f"[{self.idx}] {tag} — {label}" + (f" ({','.join(flags)})" if flags else "")
 
 

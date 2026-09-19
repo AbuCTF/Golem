@@ -86,3 +86,43 @@ async def test_configured_session_blocks_raw_shell_before_adb(tmp_path):
     with pytest.raises(GolemError) as failure:
         await session.shell("am start -n com.other/.Activity")
     assert failure.value.context["reason"] == "raw_shell_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_back_can_dismiss_android_system_ui_without_expanding_package_scope(tmp_path):
+    manifest = tmp_path / "scope.json"
+    manifest.write_text(json.dumps({
+        "version": 1,
+        "name": "one package",
+        "mode": "enforce",
+        "expires_at": time.time() + 60,
+        "devices": ["emulator-5554"],
+        "packages": ["com.example.target"],
+        "hosts": [],
+        "uri_schemes": [],
+        "allowed_actions": ["ui.*"],
+        "allowed_classes": ["local_write"],
+    }))
+
+    class DeviceUi:
+        def __init__(self):
+            self.keys = []
+
+        def app_current(self):
+            return {"package": "com.android.intentresolver"}
+
+        def press(self, key):
+            self.keys.append(key)
+
+    session = Session("target", object(), profile_dir=tmp_path / "profile")
+    session._serial = "emulator-5554"
+    session._state = State.ACTIVE
+    session._d = DeviceUi()
+    session.scope_apply(manifest)
+
+    await session.press("back")
+    assert session._d.keys == ["back"]
+
+    with pytest.raises(GolemError) as failure:
+        await session.press("enter")
+    assert failure.value.context["reason"] == "package_out_of_scope"
