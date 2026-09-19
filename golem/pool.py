@@ -81,6 +81,8 @@ class Pool:
 
         if launch:
             await session.launch()
+        else:
+            session._save_meta()
         return session
 
     async def get(self, name: str, *, launch: bool = False) -> Session:

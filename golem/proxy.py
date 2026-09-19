@@ -7,6 +7,7 @@ with full bodies, supports filtering, and pipes traffic for analysis.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import shlex
@@ -43,8 +44,8 @@ class CapturedFlow:
     duration: float | None
     content_type: str | None
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, *, include_bodies: bool = False) -> dict:
+        data = {
             "id": self.id,
             "method": self.method,
             "url": self.url,
@@ -59,6 +60,14 @@ class CapturedFlow:
             "duration": self.duration,
             "content_type": self.content_type,
         }
+        if include_bodies:
+            data["request_body_base64"] = (
+                base64.b64encode(self.request_body).decode() if self.request_body else None
+            )
+            data["response_body_base64"] = (
+                base64.b64encode(self.response_body).decode() if self.response_body else None
+            )
+        return data
 
 
 class GolemAddon:
@@ -102,9 +111,9 @@ class GolemAddon:
             path=req.path,
             status_code=resp.status_code if resp else None,
             request_headers=dict(req.headers),
-            request_body=req.get_content(limit=1_000_000),
+            request_body=_bounded_content(req, 1_000_000),
             response_headers=dict(resp.headers) if resp else None,
-            response_body=resp.get_content(limit=5_000_000) if resp else None,
+            response_body=_bounded_content(resp, 5_000_000) if resp else None,
             timestamp=req.timestamp_start,
             duration=(resp.timestamp_end - req.timestamp_start) if resp and resp.timestamp_end else None,
             content_type=resp.headers.get("content-type") if resp else None,
@@ -248,6 +257,13 @@ class ProxyServer:
         return self._running
 
 
+def _bounded_content(message, limit: int) -> bytes | None:
+    content = message.raw_content
+    if content is None:
+        return None
+    return bytes(content[:limit])
+
+
 async def install_ca_cert(serial: str, cert_path: Path | None = None) -> str:
     """Install a CA certificate into the Android system trust store.
 
@@ -308,11 +324,21 @@ async def install_ca_cert(serial: str, cert_path: Path | None = None) -> str:
     staging = "/data/local/tmp/golem_cacerts"
     await _adb("push", str(cert_path), f"/data/local/tmp/{dest_name}")
 
-    # Android 14+ (API 34): certs moved to APEX conscrypt module
     if api_level >= 34:
         apex_certs = "/apex/com.android.conscrypt/cacerts"
         out, _, rc = await _adb("shell", "ls", apex_certs)
         if rc == 0:
+            installed, _, installed_rc = await _adb(
+                "shell", "ls", f"{apex_certs}/{dest_name}",
+            )
+            label_out, _, _ = await _adb("shell", "ls", "-Zd", apex_certs)
+            if (
+                installed_rc == 0
+                and dest_name in installed
+                and ":object_r:" in label_out
+            ):
+                log.info("CA cert %s is already active", dest_name)
+                return "apex"
             result = await _install_apex_cert(serial, dest_name, apex_certs, staging, _adb)
             if result:
                 return result

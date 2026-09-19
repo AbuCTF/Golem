@@ -247,6 +247,12 @@ def main():
     p.add_argument("--host", default="10.0.2.2", help="proxy host (default: 10.0.2.2 for emulator)")
     p.add_argument("--port", type=int, default=8082)
     p.add_argument("--filters", nargs="*", help="host/path filters for traffic capture")
+    p.add_argument("--output", help="write captured flows to JSON when capture stops")
+    p.add_argument(
+        "--include-bodies",
+        action="store_true",
+        help="include base64 request and response bodies in --output",
+    )
 
     # diff
     p = sub.add_parser("diff")
@@ -1443,7 +1449,12 @@ async def _run(args):
             print(f"cert installed ({method})")
             from golem.proxy import ProxyServer
             proxy = ProxyServer(port=args.port)
-            await proxy.start(filters=args.filters)
+
+            def print_flow(flow):
+                status = flow.status_code if flow.status_code is not None else "-"
+                print(f"{flow.method:7s} {status!s:3s} {flow.url}", flush=True)
+
+            await proxy.start(filters=args.filters, on_flow=print_flow)
             print(f"mitmproxy listening on 127.0.0.1:{args.port}")
             await session.proxy_configure(host=args.host, port=args.port)
             print(f"device proxied → {args.host}:{args.port}")
@@ -1455,6 +1466,15 @@ async def _run(args):
             finally:
                 await session.proxy_clear()
                 await proxy.stop()
+                if args.output:
+                    from pathlib import Path
+                    output = Path(args.output).expanduser().resolve()
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_text(json.dumps([
+                        flow.to_dict(include_bodies=args.include_bodies)
+                        for flow in proxy.flows
+                    ], indent=2))
+                    print(f"saved {len(proxy.flows)} flows to {output}")
                 print("proxy stopped, device restored")
 
         elif cmd == "diff":

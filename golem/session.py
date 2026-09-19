@@ -565,9 +565,15 @@ class Session:
         self._require_active()
         current = self._d.app_current().get("package", "") or None
         self._authorize("ui.type", "local_write", package=current)
-        if clear:
-            await self._u2_retry(self._d.clear_text)
-        await self._u2_retry(self._d.send_keys, text)
+        focused = self._d(focused=True)
+        if focused.exists:
+            if clear:
+                await self._u2_retry(focused.clear_text)
+            await self._u2_retry(focused.set_text, text)
+        else:
+            if clear:
+                await self._u2_retry(self._d.clear_text)
+            await self._u2_retry(self._d.send_keys, text)
         self.context.record_action("type", text_length=len(text), clear=clear)
 
     async def fill(self, target: int | str | Element, text: str) -> None:
