@@ -7,6 +7,7 @@
 - Exposed safe atlas retrieval and validation through the CLI and MCP, with bounded non-symlink local pattern extensions limited to the CLI.
 - Added an SQLite coverage ledger for every APK entry, decompiled source file, parsed component, discovered endpoint, and analyzed native library, with explicit stage gaps and neutral status semantics.
 - Added bounded coverage queries and registered source slices to the CLI and MCP.
+- Added human-created multi-account labs with separate sessions, environment-only credential references, evidence-backed readiness, human-only operator gate resolution, and neutral actor/owner matrices.
 
 ## v0.7.2 - 2026-09-19
 

@@ -21,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 50
+    assert len(tools) == len(by_name) == 51
 
     expected = {
         "golem_doctor",
@@ -39,6 +39,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_research_graph",
         "golem_exploit_atlas",
         "golem_static_coverage",
+        "golem_account_lab",
         "golem_scope_policy",
         "golem_ipc_probe",
         "golem_api_diff",
@@ -248,3 +249,60 @@ def test_mcp_static_coverage_returns_bounded_neutral_source_slice(tmp_path):
     }))
     assert payload["text"] == "  void run() {}"
     assert payload["verdict"] is None
+
+
+def test_mcp_account_lab_can_request_but_not_resolve_operator_gate(
+    tmp_path, monkeypatch
+):
+    from golem import config
+    from golem.account_lab import AccountLabStore
+
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path)
+    AccountLabStore.create_from_dict({
+        "version": 1,
+        "name": "two-users",
+        "package": "com.example.target",
+        "accounts": [
+            {
+                "alias": "alice",
+                "session": "alice-session",
+                "role": "owner",
+                "credential_env_keys": ["ALICE_EMAIL"],
+            },
+            {
+                "alias": "bob",
+                "session": "bob-session",
+                "role": "other user",
+                "credential_env_keys": ["BOB_EMAIL"],
+            },
+        ],
+    })
+
+    async def call(arguments):
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](CallToolRequest(params={
+            "name": "golem_account_lab",
+            "arguments": arguments,
+        }))
+        return json.loads(result.root.content[0].text)
+
+    gate = asyncio.run(call({
+        "name": "two-users",
+        "action": "request_gate",
+        "alias": "alice",
+        "kind": "captcha",
+        "prompt": "Complete the CAPTCHA in the alice session.",
+    }))
+    assert gate["status"] == "pending"
+    status = asyncio.run(call({"name": "two-users", "action": "status"}))
+    assert status["pending_gates"] == 1
+
+    async def list_tools():
+        server = create_mcp_server()
+        result = await server.request_handlers[ListToolsRequest](ListToolsRequest())
+        return {tool.name: tool for tool in result.root.tools}
+
+    tools = asyncio.run(list_tools())
+    assert "resolve_gate" not in tools["golem_account_lab"].inputSchema["properties"][
+        "action"
+    ]["enum"]

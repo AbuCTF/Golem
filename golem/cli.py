@@ -75,6 +75,7 @@ analysis:
   api-diff        validate or run a policy-gated local API differential plan
   atlas           retrieve exploit patterns and validate reproduction manifests
   coverage        inspect static-analysis coverage and bounded source slices
+  account-lab     coordinate evidence-backed multi-account testing and operator gates
   benchmark       build, run, validate, verify, collect, or privately score offline benchmarks
 
 daemon:
@@ -403,6 +404,24 @@ def main():
     p_coverage_slice.add_argument("item_id")
     p_coverage_slice.add_argument("--start-line", type=int, default=1)
     p_coverage_slice.add_argument("--lines", type=int, default=120)
+
+    p = sub.add_parser("account-lab")
+    p_account_lab = p.add_subparsers(dest="account_lab_cmd", required=True)
+    p_account_create = p_account_lab.add_parser("create")
+    p_account_create.add_argument("manifest")
+    p_account_status = p_account_lab.add_parser("status")
+    p_account_status.add_argument("name")
+    p_account_state = p_account_lab.add_parser("account-state")
+    p_account_state.add_argument("name")
+    p_account_state.add_argument("alias")
+    p_account_state.add_argument("state")
+    p_account_state.add_argument("--evidence", action="append", default=[])
+    p_gate_resolve = p_account_lab.add_parser("gate-resolve")
+    p_gate_resolve.add_argument("name")
+    p_gate_resolve.add_argument("gate_id")
+    p_gate_resolve.add_argument("--note", required=True)
+    p_account_matrix = p_account_lab.add_parser("matrix")
+    p_account_matrix.add_argument("name")
 
     # offline benchmark contracts and evaluator
     p = sub.add_parser("benchmark")
@@ -849,6 +868,68 @@ async def _run(args):
                 raise GolemError(
                     "coverage_action_invalid",
                     f"unknown coverage action: {args.coverage_cmd}",
+                )
+        print(json.dumps(payload, indent=2))
+        return
+
+    if args.command == "account-lab":
+        from pathlib import Path
+
+        from golem.account_lab import AccountLabStore
+        from golem.errors import GolemError
+
+        if args.account_lab_cmd == "create":
+            supplied = Path(args.manifest).expanduser()
+            if (
+                supplied.is_symlink()
+                or not supplied.is_file()
+                or supplied.stat().st_size > 64 * 1024
+            ):
+                raise GolemError(
+                    "account_lab_manifest_invalid",
+                    "account lab manifest must be a regular JSON file no larger than 64 KiB",
+                )
+
+            def reject_duplicates(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise GolemError(
+                            "account_lab_manifest_invalid",
+                            f"account lab manifest contains duplicate field: {key}",
+                        )
+                    value[key] = item
+                return value
+
+            try:
+                document = json.loads(
+                    supplied.read_bytes(), object_pairs_hook=reject_duplicates
+                )
+            except GolemError:
+                raise
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise GolemError(
+                    "account_lab_manifest_invalid",
+                    "account lab manifest is not valid JSON",
+                ) from exc
+            store = AccountLabStore.create_from_dict(document)
+            payload = store.status()
+        else:
+            store = AccountLabStore(args.name)
+            if args.account_lab_cmd == "status":
+                payload = store.status()
+            elif args.account_lab_cmd == "account-state":
+                payload = store.set_account_state(
+                    args.alias, args.state, evidence_ids=args.evidence
+                )
+            elif args.account_lab_cmd == "gate-resolve":
+                payload = store.resolve_gate(args.gate_id, args.note)
+            elif args.account_lab_cmd == "matrix":
+                payload = store.matrix()
+            else:
+                raise GolemError(
+                    "account_lab_action_invalid",
+                    f"unknown account lab action: {args.account_lab_cmd}",
                 )
         print(json.dumps(payload, indent=2))
         return

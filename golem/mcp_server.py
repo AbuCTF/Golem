@@ -264,6 +264,31 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_account_lab",
+                description="Coordinate a human-created multi-account lab. Agents can inspect state, request an OTP/CAPTCHA/consent gate, record evidence-backed account readiness, and generate a neutral cross-account matrix. Agents cannot create labs, resolve operator gates, or store credential values.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "account_state", "request_gate", "matrix"],
+                        },
+                        "alias": {"type": "string"},
+                        "state": {"type": "string"},
+                        "evidence_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 64,
+                        },
+                        "kind": {"type": "string"},
+                        "prompt": {"type": "string", "maxLength": 1000},
+                    },
+                    "required": ["name", "action"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
                 name="golem_scope_policy",
                 description="Inspect or preflight a machine-enforced scope policy. Policy installation is deliberately excluded from the agent-facing MCP surface. Once a human applies a policy, consequential Session operations share the same gate.",
                 inputSchema={
@@ -1055,6 +1080,39 @@ def create_mcp_server():
                             "coverage_action_invalid",
                             f"unknown coverage action: {action}",
                         )
+                return [
+                    TextContent(
+                        type="text", text=json.dumps(payload, indent=2, default=str)
+                    )
+                ]
+
+            if name == "golem_account_lab":
+                from golem.account_lab import AccountLabStore
+                from golem.errors import GolemError
+
+                store = AccountLabStore(arguments["name"])
+                action = arguments["action"]
+                if action == "status":
+                    payload = store.status()
+                elif action == "account_state":
+                    payload = store.set_account_state(
+                        arguments.get("alias", ""),
+                        arguments.get("state", ""),
+                        evidence_ids=arguments.get("evidence_ids", []),
+                    )
+                elif action == "request_gate":
+                    payload = store.request_gate(
+                        arguments.get("alias", ""),
+                        arguments.get("kind", ""),
+                        arguments.get("prompt", ""),
+                    )
+                elif action == "matrix":
+                    payload = store.matrix()
+                else:
+                    raise GolemError(
+                        "account_lab_action_invalid",
+                        f"unknown account lab action: {action}",
+                    )
                 return [
                     TextContent(
                         type="text", text=json.dumps(payload, indent=2, default=str)
