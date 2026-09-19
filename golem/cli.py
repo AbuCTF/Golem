@@ -76,6 +76,7 @@ analysis:
   atlas           retrieve exploit patterns and validate reproduction manifests
   coverage        inspect static-analysis coverage and bounded source slices
   account-lab     coordinate evidence-backed multi-account testing and operator gates
+  ui-map          persist UI states, candidate actions, blockers, and transitions
   benchmark       build, run, validate, verify, collect, or privately score offline benchmarks
 
 daemon:
@@ -422,6 +423,32 @@ def main():
     p_gate_resolve.add_argument("--note", required=True)
     p_account_matrix = p_account_lab.add_parser("matrix")
     p_account_matrix.add_argument("name")
+
+    p = sub.add_parser("ui-map")
+    p_ui_map = p.add_subparsers(dest="ui_map_cmd", required=True)
+    p_ui_map_create = p_ui_map.add_parser("create")
+    p_ui_map_create.add_argument("name")
+    p_ui_map_create.add_argument("package")
+    p_ui_map_status = p_ui_map.add_parser("status")
+    p_ui_map_status.add_argument("name")
+    p_ui_map_observe = p_ui_map.add_parser("observe")
+    p_ui_map_observe.add_argument("name")
+    p_ui_map_observe.add_argument("session")
+    p_ui_map_candidates = p_ui_map.add_parser("candidates")
+    p_ui_map_candidates.add_argument("name")
+    p_ui_map_candidates.add_argument("state_id")
+    p_ui_map_candidates.add_argument("--unvisited", action="store_true")
+    p_ui_map_record = p_ui_map.add_parser("record")
+    p_ui_map_record.add_argument("name")
+    p_ui_map_record.add_argument("state_id")
+    p_ui_map_record.add_argument("candidate_id")
+    p_ui_map_record.add_argument(
+        "outcome",
+        choices=["reached", "no_change", "blocked", "failed", "operator_required"],
+    )
+    p_ui_map_record.add_argument("--next-state")
+    p_ui_map_record.add_argument("--evidence")
+    p_ui_map_record.add_argument("--note", default="")
 
     # offline benchmark contracts and evaluator
     p = sub.add_parser("benchmark")
@@ -934,6 +961,34 @@ async def _run(args):
         print(json.dumps(payload, indent=2))
         return
 
+    if args.command == "ui-map" and args.ui_map_cmd != "observe":
+        from golem.ui_map import UIMapStore
+
+        if args.ui_map_cmd == "create":
+            store = UIMapStore.create(args.name, args.package)
+            payload = store.status()
+        else:
+            store = UIMapStore(args.name)
+            if args.ui_map_cmd == "status":
+                payload = store.status()
+            elif args.ui_map_cmd == "candidates":
+                payload = store.candidates(
+                    args.state_id, unvisited_only=args.unvisited
+                )
+            elif args.ui_map_cmd == "record":
+                payload = store.record_transition(
+                    args.state_id,
+                    args.candidate_id,
+                    args.outcome,
+                    next_state_id=args.next_state,
+                    evidence_id=args.evidence,
+                    note=args.note,
+                )
+            else:
+                raise RuntimeError(f"unknown UI map action: {args.ui_map_cmd}")
+        print(json.dumps(payload, indent=2))
+        return
+
     if args.command == "benchmark":
         from pathlib import Path
 
@@ -1227,6 +1282,20 @@ async def _run(args):
             elements = await session.observe(interactive_only=not args.all)
             from golem.observe import format_elements
             print(format_elements(elements))
+
+        elif cmd == "ui-map":
+            from golem.ui_map import UIMapStore
+
+            session = await pool.get(args.session, launch=True)
+            elements = await session.observe()
+            state = await session.screen_state()
+            payload = UIMapStore(args.name).observe(
+                state["package"],
+                state["activity"],
+                state["orientation"],
+                elements,
+            )
+            print(json.dumps(payload, indent=2))
 
         elif cmd == "tap":
             session = await pool.get(args.name, launch=True)

@@ -21,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 51
+    assert len(tools) == len(by_name) == 52
 
     expected = {
         "golem_doctor",
@@ -40,6 +40,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_exploit_atlas",
         "golem_static_coverage",
         "golem_account_lab",
+        "golem_ui_map",
         "golem_scope_policy",
         "golem_ipc_probe",
         "golem_api_diff",
@@ -66,6 +67,30 @@ def test_mcp_advertises_complete_agent_workflow():
         ]["default"]
         is False
     )
+
+
+def test_mcp_ui_map_can_inspect_but_not_create_maps(tmp_path, monkeypatch):
+    from golem import config
+    from golem.ui_map import UIMapStore
+
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path)
+    UIMapStore.create("venice", "com.ai.venice")
+
+    async def status():
+        server = create_mcp_server()
+        return await server.request_handlers[CallToolRequest](
+            CallToolRequest(
+                params={
+                    "name": "golem_ui_map",
+                    "arguments": {"name": "venice", "action": "status"},
+                }
+            )
+        )
+
+    result = asyncio.run(status())
+    payload = json.loads(result.root.content[0].text)
+    assert payload["states"] == 0
+    assert payload["complete"] is False
 
 
 def test_mcp_api_diff_validation_never_executes_the_plan():

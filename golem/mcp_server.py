@@ -289,6 +289,33 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_ui_map",
+                description="Persist a privacy-reduced UI state graph for one in-scope package. Observe current state, retrieve unvisited candidates and operator gates, or record outcomes. This tool does not execute candidate actions or claim complete coverage.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "observe", "candidates", "record"],
+                        },
+                        "session": {"type": "string"},
+                        "state_id": {"type": "string"},
+                        "candidate_id": {"type": "string"},
+                        "unvisited_only": {"type": "boolean", "default": False},
+                        "outcome": {
+                            "type": "string",
+                            "enum": ["reached", "no_change", "blocked", "failed", "operator_required"],
+                        },
+                        "next_state_id": {"type": "string"},
+                        "evidence_id": {"type": "string"},
+                        "note": {"type": "string", "maxLength": 1000},
+                    },
+                    "required": ["name", "action"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
                 name="golem_scope_policy",
                 description="Inspect or preflight a machine-enforced scope policy. Policy installation is deliberately excluded from the agent-facing MCP surface. Once a human applies a policy, consequential Session operations share the same gate.",
                 inputSchema={
@@ -1112,6 +1139,54 @@ def create_mcp_server():
                     raise GolemError(
                         "account_lab_action_invalid",
                         f"unknown account lab action: {action}",
+                    )
+                return [
+                    TextContent(
+                        type="text", text=json.dumps(payload, indent=2, default=str)
+                    )
+                ]
+
+            if name == "golem_ui_map":
+                from golem.errors import GolemError
+                from golem.ui_map import UIMapStore
+
+                store = UIMapStore(arguments["name"])
+                action = arguments["action"]
+                if action == "status":
+                    payload = store.status()
+                elif action == "observe":
+                    session_name = arguments.get("session")
+                    if not session_name:
+                        raise GolemError(
+                            "ui_map_session_required",
+                            "session is required for a UI map observation",
+                        )
+                    session = await _get_session(session_name)
+                    elements = await session.observe()
+                    state = await session.screen_state()
+                    payload = store.observe(
+                        state["package"],
+                        state["activity"],
+                        state["orientation"],
+                        elements,
+                    )
+                elif action == "candidates":
+                    payload = store.candidates(
+                        arguments.get("state_id", ""),
+                        unvisited_only=arguments.get("unvisited_only", False),
+                    )
+                elif action == "record":
+                    payload = store.record_transition(
+                        arguments.get("state_id", ""),
+                        arguments.get("candidate_id", ""),
+                        arguments.get("outcome", ""),
+                        next_state_id=arguments.get("next_state_id"),
+                        evidence_id=arguments.get("evidence_id"),
+                        note=arguments.get("note", ""),
+                    )
+                else:
+                    raise GolemError(
+                        "ui_map_action_invalid", f"unknown UI map action: {action}"
                     )
                 return [
                     TextContent(

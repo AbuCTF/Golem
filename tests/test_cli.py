@@ -78,6 +78,25 @@ def test_atlas_cli_retrieves_bounded_patterns_without_a_verdict(monkeypatch, cap
     payload = json.loads(capsys.readouterr().out)
     assert payload["returned"] == 1
     assert payload["patterns"][0]["id"] == "android.webview-origin-to-native-bridge"
+
+
+def test_ui_map_cli_create_is_human_controlled_and_neutral(tmp_path, monkeypatch, capsys):
+    from golem import config
+
+    monkeypatch.setattr(config, "ARTIFACTS_DIR", tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["golem", "ui-map", "create", "venice", "com.ai.venice"],
+    )
+
+    main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["package"] == "com.ai.venice"
+    assert payload["states"] == 0
+    assert payload["complete"] is False
+    assert payload["verdict"] is None
     assert payload["verdict"] is None
 
 

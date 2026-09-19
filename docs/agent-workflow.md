@@ -184,6 +184,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_research_graph`
 - `golem_exploit_atlas`
 - `golem_static_coverage`
+- `golem_ui_map`
 - `golem_account_lab`
 - `golem_scope_policy`
 - `golem_ipc_probe`
@@ -246,6 +247,11 @@ retrieve registered source slices without placing the whole decompilation in
 context. Check `gaps` before claiming coverage. `pattern_scanned` only records a
 tool pass; it does not mean the file received semantic review. See
 [Static coverage ledger](static-coverage.md).
+
+Use `golem_ui_map` to persist privacy-reduced UI states, retrieve unvisited
+candidate actions, identify operator-gated controls, and record transition
+outcomes after normal policy-gated UI actions. It never executes a candidate or
+claims complete application coverage. See [UI state map](ui-map.md).
 
 Use `golem_account_lab` to coordinate signup and login across separate account
 sessions. Agents may request an operator gate but cannot resolve one over MCP or
