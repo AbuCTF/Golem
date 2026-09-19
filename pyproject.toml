@@ -31,12 +31,16 @@ mcp = [
 static = [
     "apkid",
 ]
+hermes = [
+    "hermes-dec>=0.1.7,<0.2",
+]
 play = [
     "gplaydl>=4.2,<5",
 ]
 all = [
     "apkid",
     "gplaydl>=4.2,<5",
+    "hermes-dec>=0.1.7,<0.2",
     "mcp>=1.0,<2",
     "mitmproxy>=10.0",
 ]

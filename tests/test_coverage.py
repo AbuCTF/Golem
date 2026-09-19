@@ -91,6 +91,27 @@ def test_static_coverage_accounts_for_artifacts_and_keeps_semantic_review_open(t
     assert gaps["gaps"][0]["locator"] == "stages/jadx"
 
 
+def test_coverage_merges_endpoints_that_only_differ_by_credentials_or_query(tmp_path):
+    apk, root = _fixture(tmp_path)
+    analysis = _analysis()
+    analysis.endpoints.extend(
+        [
+            "https://api.example.test/v1/records?token=other",
+            "https://second:password@api.example.test/v1/records#other",
+        ]
+    )
+
+    database, summary = build_static_coverage([apk], root, analysis)
+
+    assert summary["by_kind"]["endpoint"] == 1
+    with CoverageLedger(database) as ledger:
+        endpoint = ledger.query(kind="endpoint")["items"][0]
+    assert endpoint["details"] == {
+        "endpoint": "https://api.example.test/v1/records",
+        "observations": 3,
+    }
+
+
 def test_source_slice_is_bounded_and_only_reads_registered_source(tmp_path):
     apk, root = _fixture(tmp_path)
     database, _ = build_static_coverage([apk], root, _analysis())

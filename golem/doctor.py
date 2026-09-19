@@ -129,6 +129,19 @@ async def diagnose(*, profile: str = "full") -> DoctorReport:
             )
         )
 
+    hermes = executable("hbc-decompiler")
+    report.checks.append(
+        Check(
+            "hbc-decompiler",
+            "ok" if hermes else "warning",
+            hermes or "not installed",
+            ("static-hermes",),
+            None
+            if hermes
+            else "Install the Hermes extra for React Native bytecode: pip install 'golem[hermes]'.",
+        )
+    )
+
     for name, module, features in [
         ("uiautomator2", "uiautomator2", ("dynamic",)),
         ("frida-python", "frida", ("dynamic",)),

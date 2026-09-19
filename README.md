@@ -257,7 +257,7 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Runtime diagnostics** | Bounded package-aware logcat, installed/runtime metadata, deep-link launches, and clean state checkpoints |
 | **Traffic interception** | mitmproxy with tmpfs CA cert install for Android 11+ |
 | **Play acquisition** | Latest/version-pinned `gplaydl` downloads, split validation, hashes, ABI inventory, versioned workspaces |
-| **Static analysis** | Whole split-set JADX plus apktool Smali, APKiD, redacted secret locations, endpoints, manifest security context, source-linked review queue |
+| **Static analysis** | Whole split-set JADX plus apktool Smali, APKiD, optional Hermes bytecode decompilation, redacted secret locations, endpoints, manifest security context, source-linked review queue |
 | **Coverage ledger** | Queryable APK-entry, Java/Kotlin/Smali/JS/HTML, component, endpoint, and native inventory with explicit stage gaps and bounded source retrieval |
 | **Device personas** | 6 real device profiles, 6 carriers, seeded PRNG for consistent fingerprints |
 | **Evidence store** | Screenshot, traffic, Frida, shell, observe capture with index |

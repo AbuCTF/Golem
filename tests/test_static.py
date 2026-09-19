@@ -14,6 +14,7 @@ from golem.static import (
     _analyze_native_libs,
     _build_chain_hypotheses,
     _parse_manifest,
+    _run_hermes,
     _scan_sources,
 )
 
@@ -290,6 +291,74 @@ def test_apktool_stage_decodes_every_split(tmp_path, monkeypatch):
     assert Path(analysis.split_resource_dirs[0]).is_dir()
     assert (output / "apktool-splits" / ".golem-complete").is_file()
     assert analysis.stages[-1]["decoded"] == 1
+
+
+def test_hermes_stage_decompiles_bytecode_into_the_scanned_tree(tmp_path, monkeypatch):
+    output = tmp_path / "analysis"
+    bundle = output / "apktool" / "assets" / "index.android.bundle"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f" + (98).to_bytes(4, "little"))
+    analysis = APKAnalysis(apk_path="target.apk", resources_dir=output / "apktool")
+
+    async def decompile(command, **kwargs):
+        Path(command[-1]).write_text('const endpoint = "https://api.example.test/v1";')
+        return CommandResult(
+            command=command,
+            returncode=0,
+            stdout="",
+            stderr="warning\n" * 100,
+            stderr_truncated=True,
+        )
+
+    monkeypatch.setattr(static, "_cmd_exists", lambda name: True)
+    monkeypatch.setattr(static, "run_bounded", decompile)
+
+    asyncio.run(_run_hermes(output, analysis))
+    asyncio.run(_scan_sources(output, analysis))
+
+    stage = next(item for item in analysis.stages if item["name"] == "hermes")
+    assert stage["status"] == "warnings"
+    assert stage["results"][0]["bytecode_version"] == 98
+    assert stage["results"][0]["stderr_truncated"] is True
+    assert (output / "hermes" / ".golem-complete").is_file()
+    assert "https://api.example.test/v1" in analysis.endpoints
+
+    cached = APKAnalysis(apk_path="target.apk", resources_dir=output / "apktool")
+    asyncio.run(_run_hermes(output, cached))
+    assert cached.stages[-1]["status"] == "warnings"
+    assert cached.stages[-1]["cached"] is True
+
+
+def test_hermes_stage_reports_missing_optional_decompiler(tmp_path, monkeypatch):
+    output = tmp_path / "analysis"
+    bundle = output / "apktool" / "assets" / "index.android.bundle"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f" + (98).to_bytes(4, "little"))
+    analysis = APKAnalysis(apk_path="target.apk", resources_dir=output / "apktool")
+    monkeypatch.setattr(static, "_cmd_exists", lambda name: False)
+
+    asyncio.run(_run_hermes(output, analysis))
+
+    assert analysis.stages[-1]["status"] == "missing"
+    assert analysis.stages[-1]["bundles"] == 1
+
+
+def test_hermes_stage_keeps_legacy_cached_output_as_a_warning(tmp_path, monkeypatch):
+    output = tmp_path / "analysis"
+    bundle = output / "apktool" / "assets" / "index.android.bundle"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f" + (98).to_bytes(4, "little"))
+    cache = output / "hermes"
+    cache.mkdir()
+    (cache / "000-index.android.bundle.js").write_text("var app = true;")
+    (cache / ".golem-complete").write_text("ok\n")
+    analysis = APKAnalysis(apk_path="target.apk", resources_dir=output / "apktool")
+    monkeypatch.setattr(static, "_cmd_exists", lambda name: True)
+
+    asyncio.run(_run_hermes(output, analysis))
+
+    assert analysis.stages[-1]["status"] == "warnings"
+    assert analysis.stages[-1]["cached"] is True
 
 
 def test_agent_summary_is_bounded_and_points_to_full_report():

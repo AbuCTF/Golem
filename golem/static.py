@@ -21,7 +21,7 @@ from pathlib import Path
 
 from golem import config
 from golem.errors import GolemError
-from golem.runner import executable, run
+from golem.runner import executable, run, run_bounded
 
 log = logging.getLogger(__name__)
 
@@ -210,6 +210,7 @@ async def analyze_apks(
         _run_jadx(apks, out, analysis),
         _run_apkid(apk, analysis),
     )
+    await _run_hermes(out, analysis)
 
     # Scan JADX Java and apktool Smali together. The Smali pass preserves
     # visibility when JADX cannot reconstruct an obfuscated or malformed method.
@@ -417,6 +418,101 @@ async def _run_apkid(apk: Path, analysis: APKAnalysis) -> None:
         analysis.stages.append({"name": "apkid", "status": "ok"})
     except json.JSONDecodeError:
         analysis.stages.append({"name": "apkid", "status": "failed"})
+
+
+async def _run_hermes(out: Path, analysis: APKAnalysis) -> None:
+    roots = [path for path in [analysis.resources_dir] if path]
+    roots.extend(Path(path) for path in analysis.split_resource_dirs)
+    bundles = []
+    for root in roots:
+        for path in root.rglob("*"):
+            if not path.is_file() or path.stat().st_size < 12:
+                continue
+            try:
+                with path.open("rb") as handle:
+                    header = handle.read(12)
+            except OSError:
+                continue
+            if header[:4] == b"\xc6\x1f\xbc\x03":
+                bundles.append((path, int.from_bytes(header[8:12], "little")))
+    bundles = sorted(set(bundles), key=lambda item: str(item[0]))[:32]
+    if not bundles:
+        analysis.stages.append({"name": "hermes", "status": "ok", "bundles": 0})
+        return
+    if not _cmd_exists("hbc-decompiler"):
+        analysis.stages.append(
+            {
+                "name": "hermes",
+                "status": "missing",
+                "bundles": len(bundles),
+                "hint": "install the hermes extra: pip install 'golem[hermes]'",
+            }
+        )
+        return
+
+    destination = out / "hermes"
+    complete = destination / ".golem-complete"
+    if complete.exists():
+        try:
+            cached = json.loads(complete.read_text())
+        except (OSError, ValueError):
+            cached = None
+        if isinstance(cached, dict):
+            cached.update({"name": "hermes", "cached": True})
+            analysis.stages.append(cached)
+            return
+        if any(destination.glob("*.js")):
+            analysis.stages.append(
+                {
+                    "name": "hermes",
+                    "status": "warnings",
+                    "bundles": len(bundles),
+                    "cached": True,
+                    "hint": "cached output predates Hermes diagnostics",
+                }
+            )
+            return
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+
+    started = time.monotonic()
+    results = []
+    for index, (bundle, version) in enumerate(bundles):
+        output = destination / f"{index:03d}-{_safe_stage_name(bundle.name)}.js"
+        result = await run_bounded(
+            ["hbc-decompiler", str(bundle), str(output)],
+            check=False,
+            timeout=1800,
+            max_output_bytes=64 * 1024,
+        )
+        results.append(
+            {
+                "bundle": str(bundle.relative_to(out)),
+                "bytecode_version": version,
+                "output": str(output.relative_to(out)),
+                "returncode": result.returncode,
+                "stderr_tail": result.stderr[-4000:],
+                "stderr_truncated": result.stderr_truncated,
+            }
+        )
+    outputs_ok = True
+    for item in results:
+        output = out / item["output"]
+        if item["returncode"] != 0 or not output.is_file() or output.stat().st_size == 0:
+            outputs_ok = False
+            break
+    warned = any(item["stderr_tail"].strip() for item in results)
+    stage = {
+        "name": "hermes",
+        "status": "warnings" if warned or not outputs_ok else "ok",
+        "bundles": len(bundles),
+        "duration_seconds": round(time.monotonic() - started, 2),
+        "results": results,
+    }
+    if outputs_ok:
+        complete.write_text(json.dumps(stage, sort_keys=True))
+    analysis.stages.append(stage)
 
 
 # ── Secret patterns ──

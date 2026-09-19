@@ -538,8 +538,10 @@ def build_static_coverage(
                 )
             )
 
-    for endpoint in sorted(set(analysis.endpoints)):
-        sanitized = _sanitize_endpoint(endpoint)
+    endpoints: Counter[str] = Counter(
+        _sanitize_endpoint(endpoint) for endpoint in set(analysis.endpoints)
+    )
+    for sanitized, observations in sorted(endpoints.items()):
         safe = hashlib.sha256(sanitized.encode()).hexdigest()[:16]
         add(
             CoverageItem(
@@ -548,7 +550,7 @@ def build_static_coverage(
                 origin="unknown",
                 status="discovered",
                 analyzers=("source-scan",),
-                details={"endpoint": sanitized},
+                details={"endpoint": sanitized, "observations": observations},
             )
         )
 
