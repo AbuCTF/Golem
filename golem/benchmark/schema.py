@@ -38,11 +38,13 @@ ARTIFACT_KINDS = frozenset({
 })
 FIXTURE_KINDS = frozenset({"apk", "apks", "aab", "xapk"})
 CAPABILITIES = frozenset({
-    "acquisition", "static_analysis", "manifest_analysis", "native_analysis",
+    "acquisition", "apk_inventory", "corpus_observations", "static_analysis",
+    "manifest_analysis", "native_analysis",
     "ui_automation", "ipc_probe", "runtime_monitoring", "network_capture",
     "api_differential", "evidence_capture", "crash_triage",
 })
 ADAPTERS = frozenset({
+    "golem-apk-inventory", "golem-corpus-observations",
     "gplaydl", "bundletool", "jadx", "apktool", "apkid", "readelf",
     "adb", "uiautomator2", "frida", "mitmproxy",
 })

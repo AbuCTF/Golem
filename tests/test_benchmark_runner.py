@@ -91,6 +91,10 @@ class _Adapter:
 
     async def run(self, request, context):
         self.calls.append(request.capability)
+        assert request.fixture_package == "com.example.fixture"
+        assert request.fixture_artifact_ids == ("fixture-apk",)
+        assert request.fixture_artifacts[0].kind == "apk"
+        assert len(request.fixture_artifacts[0].sha256) == 64
         if self.delay:
             await asyncio.sleep(self.delay)
         fixture = context.read_fixture("fixture-apk", max_bytes=1024)

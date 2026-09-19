@@ -36,6 +36,10 @@
 - Required all four truth validation groups for root credit, restricted chains to distinct root groups, and hardened retained collection rebinding.
 - Aligned runner artifact and observation bounds with collectable submissions, reloaded adapter factories from the frozen registry at execution, and bound replay-step history, plans, events, and partial failure evidence into terminal verification.
 - Added portable Windows path validation and bounded, deadline-aware fixture hashing with per-artifact and aggregate limits.
+- Added a deterministic public Android reference corpus with two neutral, APK-shaped harness cases and no bundled evaluator truth.
+- Added closed repository-owned APK inventory and corpus-observation adapters that run without extraction, subprocesses, devices, environment access, or network access.
+- Added explicit CLI corpus construction and trusted-adapter execution with short-lived automatic digest binding and mandatory operator acknowledgement.
+- Extended trusted adapter requests with package and hash-bound fixture descriptors so replay receipts bind the exact input kinds and digests.
 
 ## v0.7.1
 

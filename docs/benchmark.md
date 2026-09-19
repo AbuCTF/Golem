@@ -24,10 +24,48 @@ module names, commands, scripts, paths, or plugin entry points.
 Only repository-owned adapters should be registered. An adapter is trusted
 in-process Python code, not sandboxed third-party code. The registry accepts
 only `execution_class="trusted_offline"` and the exact declared effects
-`fixture.read` and `run.write`, then freezes before planning. The first
-benchmark slice ships the
-registry and fake-adapter test harness, not real JADX, ADB, Frida, or network
-execution. Real adapters need a later policy-gated design.
+`fixture.read` and `run.write`, then freezes before planning.
+
+The built-in registry currently contains two bounded adapters:
+
+- `golem-apk-inventory` parses only the ZIP central directory from a bounded
+  tail read. It never extracts or decompresses an entry.
+- `golem-corpus-observations` validates and canonicalizes bounded, data-only
+  manifest, slice, replay, and postcondition observations.
+
+Neither adapter invokes JADX, apktool, ADB, Frida, a shell, or a network. Those
+tools require a separate process broker with executable and argument
+allowlists, network isolation, process-tree cancellation, output limits, and
+toolchain attestation before they can join this execution path.
+
+## Reference corpus
+
+Build the deterministic public corpus anywhere outside the source tree:
+
+```bash
+golem benchmark corpus-build ./android-reference-corpus
+```
+
+It produces two neutral harness cases, `parcel-17` and `quartz-41`. Each case
+contains a canonical scenario, one APK-shaped ZIP fixture, and a bounded
+observation document. The fixtures exercise ordinary APK inventory plus hostile
+archive metadata such as a traversal name and a portable case collision. They
+are structural benchmark inputs, not installable Android applications. No
+private evaluator truth, expected finding, severity, or verdict is included.
+These are transparent `harness_coverage` smoke cases and must not be reused as
+blind `agent_hunt` evaluation cases. Their observation records are intentionally
+visible to exercise transport, canonicalization, provenance, and scoring.
+
+Rebuilding in another directory produces the same artifact and scenario
+digests. Rebuilding over identical files is idempotent; a conflicting file or
+symlink fails closed.
+
+Corpus and run roots must be local directories controlled by the invoking user
+and must not be concurrently mutated by another principal. Path confinement
+rejects observed symlinks and conflicting files, but this is not an isolation
+boundary for an attacker who can race directory replacement. Likewise,
+cooperative cancellation cannot interrupt a read already stuck inside a kernel
+or hostile FUSE/network filesystem. Use ordinary local storage for fixtures.
 
 ## Public scenario
 
@@ -84,6 +122,21 @@ Validate without executing anything:
 golem benchmark validate-scenario ./scenario.json
 ```
 
+Run a reference case through only the repository-owned adapters:
+
+```bash
+golem benchmark run \
+  ./android-reference-corpus/cases/parcel-17/scenario.json \
+  --bundle-root ./android-reference-corpus/cases/parcel-17/bundle \
+  --root ./benchmark-runs \
+  --run-id parcel-17-local \
+  --acknowledge-trusted-adapters
+```
+
+The explicit acknowledgement is mandatory because adapters are trusted Python
+code. `benchmark run` accepts only the built-in closed registry; it cannot load
+an adapter from the scenario, filesystem, environment, or plugin metadata.
+
 ## Run binding
 
 Execution requires a short-lived operator-supplied binding over the exact
@@ -107,9 +160,11 @@ sorted.
 
 The Python API constructs an `AdapterRegistry`, freezes it, prepares the run,
 and calls `await runner.execute(prepared)`. Adapters receive only an
-`AdapterRequest` and narrow `AdapterContext` methods to read one pinned fixture
-artifact, reserve a checkpoint, or emit one bounded artifact. They cannot emit
-claims, scores, scope decisions, impact, or verdicts.
+`AdapterRequest` with hash-bound fixture descriptors and narrow
+`AdapterContext` methods to read one pinned fixture artifact, read a bounded
+tail while hashing the entire artifact, reserve a checkpoint, or emit one
+bounded artifact. They cannot emit claims, scores, scope decisions, impact, or
+verdicts.
 
 Each non-`unavailable` coverage result must preserve at least one artifact.
 A capability may emit at most 32 artifacts and a run at most 128, matching the

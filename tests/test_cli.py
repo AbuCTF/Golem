@@ -100,6 +100,99 @@ def test_benchmark_cli_validates_public_scenario_without_execution(tmp_path, mon
     assert payload["verdict"] is None
 
 
+def test_benchmark_cli_builds_and_runs_reference_corpus(tmp_path, monkeypatch, capsys):
+    corpus = tmp_path / "corpus"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["golem", "benchmark", "corpus-build", str(corpus)],
+    )
+    main()
+    built = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in built["cases"]] == ["parcel-17", "quartz-41"]
+    assert built["private_truth_included"] is False
+
+    runs = tmp_path / "runs"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "golem",
+            "benchmark",
+            "run",
+            str(corpus / "cases" / "parcel-17" / "scenario.json"),
+            "--bundle-root",
+            str(corpus / "cases" / "parcel-17" / "bundle"),
+            "--root",
+            str(runs),
+            "--run-id",
+            "cli-reference",
+            "--acknowledge-trusted-adapters",
+        ],
+    )
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "completed"
+    assert [item["status"] for item in result["coverage"]] == ["covered", "covered"]
+    assert result["verdict"] is None
+
+
+def test_benchmark_cli_requires_explicit_adapter_acknowledgement(tmp_path, monkeypatch):
+    from golem.benchmark.corpus import build_reference_corpus
+
+    case = build_reference_corpus(tmp_path / "corpus")[0]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "golem",
+            "benchmark",
+            "run",
+            str(case.scenario_path),
+            "--bundle-root",
+            str(case.bundle_root),
+        ],
+    )
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+
+
+def test_benchmark_cli_auto_resolves_built_in_adapters(tmp_path, monkeypatch, capsys):
+    from golem.benchmark.corpus import build_reference_corpus
+
+    case = build_reference_corpus(tmp_path / "corpus")[0]
+    data = case.scenario.to_dict()
+    for capability in data["capabilities"]:
+        capability["adapter"] = None
+    scenario = tmp_path / "auto-scenario.json"
+    scenario.write_text(json.dumps(data))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "golem",
+            "benchmark",
+            "run",
+            str(scenario),
+            "--bundle-root",
+            str(case.bundle_root),
+            "--root",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "auto-adapters",
+            "--acknowledge-trusted-adapters",
+        ],
+    )
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "completed"
+    assert [item["adapter"] for item in result["coverage"]] == [
+        "golem-apk-inventory",
+        "golem-corpus-observations",
+    ]
+
+
 def test_benchmark_cli_scores_only_through_persisted_collection_verification(
     tmp_path, monkeypatch, capsys
 ):

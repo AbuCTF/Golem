@@ -73,7 +73,7 @@ analysis:
   scope           apply or inspect a machine-enforced session scope policy
   ipc             build or run a policy-gated cross-UID IPC probe
   api-diff        validate or run a policy-gated local API differential plan
-  benchmark       validate, verify, collect, or privately score offline benchmark runs
+  benchmark       build, run, validate, verify, collect, or privately score offline benchmarks
 
 daemon:
   daemon          start the Golem daemon (JSON-RPC over Unix socket)
@@ -368,6 +368,20 @@ def main():
     p_validate_scenario.add_argument("scenario")
     p_validate_submission = p_benchmark.add_parser("validate-submission")
     p_validate_submission.add_argument("submission")
+    p_corpus_build = p_benchmark.add_parser("corpus-build")
+    p_corpus_build.add_argument("output")
+    p_run = p_benchmark.add_parser("run")
+    p_run.add_argument("scenario")
+    p_run.add_argument("--bundle-root", required=True)
+    p_run.add_argument("--root")
+    p_run.add_argument("--run-id")
+    p_run.add_argument("--expires-in", type=int, default=900)
+    p_run.add_argument(
+        "--acknowledge-trusted-adapters",
+        action="store_true",
+        required=True,
+        help="explicitly permit repository-owned in-process adapter execution",
+    )
     for action in ("status", "verify"):
         p_action = p_benchmark.add_parser(action)
         p_action.add_argument("run_id")
@@ -688,7 +702,11 @@ async def _run(args):
         from pathlib import Path
 
         from golem import config
-        from golem.benchmark.runner import AdapterRegistry, BenchmarkRunner
+        from golem.benchmark.runner import (
+            AdapterRegistry,
+            BenchmarkRunBinding,
+            BenchmarkRunner,
+        )
         from golem.benchmark.schema import BenchmarkScenario, BenchmarkSubmission
         from golem.errors import GolemError
 
@@ -732,7 +750,68 @@ async def _run(args):
                 ) from exc
 
         action = args.benchmark_cmd
-        if action == "validate-scenario":
+        if action == "corpus-build":
+            from golem.benchmark.corpus import build_reference_corpus
+
+            cases = build_reference_corpus(args.output)
+            payload = {
+                "corpus_root": str(Path(args.output).expanduser().resolve()),
+                "cases": [item.to_dict() for item in cases],
+                "private_truth_included": False,
+            }
+        elif action == "run":
+            import math
+            import time
+
+            from golem.benchmark.adapters import trusted_offline_registry
+
+            if not 1 <= args.expires_in <= 86_400:
+                raise GolemError(
+                    "benchmark_binding_invalid",
+                    "--expires-in must be between 1 and 86400 seconds",
+                )
+            scenario = BenchmarkScenario.parse(
+                read_bytes(args.scenario, max_bytes=256 * 1024)
+            )
+            registry = trusted_offline_registry()
+            registry.freeze()
+            allowed_adapters = tuple(
+                sorted(
+                    {
+                        resolved[0].id
+                        for capability in scenario.capabilities
+                        if (
+                            resolved := registry.resolve(
+                                capability.name, capability.adapter
+                            )
+                        )
+                    }
+                )
+            )
+            binding = BenchmarkRunBinding.from_dict(
+                {
+                    "schema_version": 1,
+                    "scenario_id": scenario.id,
+                    "scenario_sha256": scenario.scenario_hash,
+                    "bundle_id": scenario.fixture.bundle_id,
+                    "bundle_sha256": scenario.fixture.bundle_sha256,
+                    "expires_at": math.ceil(time.time()) + args.expires_in,
+                    "allowed_adapters": list(allowed_adapters),
+                    "acknowledge_trusted_adapter_execution": args.acknowledge_trusted_adapters,
+                }
+            )
+            root = Path(args.root).expanduser().resolve() if args.root else (
+                config.ARTIFACTS_DIR / "benchmarks" / "runs"
+            )
+            runner = BenchmarkRunner(root, registry)
+            prepared = runner.prepare(
+                scenario,
+                bundle_root=Path(args.bundle_root).expanduser().resolve(),
+                binding=binding,
+                run_id=args.run_id,
+            )
+            payload = await runner.execute(prepared)
+        elif action == "validate-scenario":
             scenario = BenchmarkScenario.parse(read_bytes(args.scenario, max_bytes=256 * 1024))
             payload = {
                 "validated": True,

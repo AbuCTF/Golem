@@ -9,6 +9,7 @@ filesystem path to adapter code.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hashlib
 import inspect
 import json
@@ -50,6 +51,7 @@ MAX_RUN_BINDING_BYTES = 64 * 1024
 MAX_FIXTURE_ARTIFACT_BYTES = 512 * 1024 * 1024
 MAX_FIXTURE_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_FIXTURE_PREFLIGHT_SECONDS = 60.0
+MAX_FIXTURE_TAIL_BYTES = 16 * 1024 * 1024
 MAX_OBSERVATION_FACTS = 256
 MAX_FACT_BYTES = 4096
 MAX_STEP_OUTPUT_ARTIFACTS = 32
@@ -288,13 +290,32 @@ class AdapterDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class AdapterFixture:
+    id: str
+    kind: str
+    sha256: str
+
+    @classmethod
+    def from_artifact(cls, artifact: Artifact) -> "AdapterFixture":
+        return cls(id=artifact.id, kind=artifact.kind, sha256=artifact.sha256)
+
+    def to_dict(self) -> dict[str, str]:
+        return {"id": self.id, "kind": self.kind, "sha256": self.sha256}
+
+
+@dataclass(frozen=True, slots=True)
 class AdapterRequest:
     scenario_id: str
     scenario_sha256: str
     capability: str
     adapter_id: str
     fixture_id: str
-    fixture_artifact_ids: tuple[str, ...]
+    fixture_package: str | None
+    fixture_artifacts: tuple[AdapterFixture, ...]
+
+    @property
+    def fixture_artifact_ids(self) -> tuple[str, ...]:
+        return tuple(item.id for item in self.fixture_artifacts)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -303,7 +324,8 @@ class AdapterRequest:
             "capability": self.capability,
             "adapter_id": self.adapter_id,
             "fixture_id": self.fixture_id,
-            "fixture_artifact_ids": list(self.fixture_artifact_ids),
+            "fixture_package": self.fixture_package,
+            "fixture_artifacts": [item.to_dict() for item in self.fixture_artifacts],
         }
 
 
@@ -567,6 +589,92 @@ class AdapterContext:
         if hashlib.sha256(value).hexdigest() != artifact.sha256:
             raise _error("benchmark_fixture_changed", "fixture artifact changed after preflight", artifact_id=artifact.id)
         return value
+
+    async def read_fixture_tail(
+        self, artifact_id: str, *, max_bytes: int
+    ) -> tuple[int, bytes]:
+        """Hash one pinned fixture while retaining the same stream's bounded tail."""
+        self.__ensure_open()
+        self.__ledger.reserve_operation()
+        artifact = self.__artifacts.get(_identifier(artifact_id, "fixture artifact ID"))
+        if artifact is None:
+            raise _error("benchmark_fixture_invalid", "adapter requested an unknown fixture artifact")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_FIXTURE_TAIL_BYTES:
+            raise _error("benchmark_runner_invalid", "fixture tail bound is invalid")
+        path = _confined_artifact(self.__bundle_root, artifact.path)
+        cancelled = threading.Event()
+        try:
+            return await asyncio.to_thread(
+                self.__read_fixture_tail_sync,
+                path,
+                artifact,
+                max_bytes,
+                cancelled,
+            )
+        finally:
+            cancelled.set()
+
+    def __read_fixture_tail_sync(
+        self,
+        path: Path,
+        artifact: Artifact,
+        max_bytes: int,
+        cancelled: threading.Event,
+    ) -> tuple[int, bytes]:
+        try:
+            before = path.lstat()
+            digest = hashlib.sha256()
+            chunks: deque[bytes] = deque()
+            retained = 0
+            total_size = 0
+            with path.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise _error("benchmark_fixture_changed", "fixture changed while it was opened")
+                while True:
+                    if cancelled.is_set():
+                        raise _error(
+                            "benchmark_budget_exceeded",
+                            "fixture tail read was cancelled",
+                            budget="wall_seconds",
+                        )
+                    self.__ledger.remaining_seconds()
+                    block = stream.read(1024 * 1024)
+                    if not block:
+                        break
+                    digest.update(block)
+                    chunks.append(block)
+                    retained += len(block)
+                    total_size += len(block)
+                    while retained > max_bytes:
+                        excess = retained - max_bytes
+                        first = chunks[0]
+                        if excess >= len(first):
+                            retained -= len(chunks.popleft())
+                        else:
+                            chunks[0] = first[excess:]
+                            retained -= excess
+                after = os.fstat(stream.fileno())
+        except GolemError:
+            raise
+        except OSError as exc:
+            raise _error("benchmark_fixture_changed", "fixture became unavailable after preflight") from exc
+        if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ):
+            raise _error("benchmark_fixture_changed", "fixture changed while it was read")
+        if digest.hexdigest() != artifact.sha256:
+            raise _error(
+                "benchmark_fixture_changed",
+                "fixture artifact changed after preflight",
+                artifact_id=artifact.id,
+            )
+        if total_size != opened.st_size:
+            raise _error("benchmark_fixture_changed", "fixture size changed while it was read")
+        return total_size, b"".join(chunks)
 
     def emit_artifact(self, kind: str, content: bytes, metadata: Mapping[str, object]) -> str:
         self.__ensure_open()
@@ -858,7 +966,11 @@ class BenchmarkRunner:
                     capability=step.capability.name,
                     adapter_id=step.descriptor.id,
                     fixture_id=prepared.scenario.fixture.id,
-                    fixture_artifact_ids=tuple(item.id for item in prepared.scenario.fixture.artifacts),
+                    fixture_package=prepared.scenario.fixture.package,
+                    fixture_artifacts=tuple(
+                        AdapterFixture.from_artifact(item)
+                        for item in prepared.scenario.fixture.artifacts
+                    ),
                 )
                 context = AdapterContext(
                     capability=step.capability.name,
