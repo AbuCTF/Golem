@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.7.2 - 2026-09-19
+
 - Added deduplicated native-library extraction and ELF hardening analysis.
 - Added unsafe native-memory imports, JNI exports, and Java native-boundary signals.
 - Grouped equivalent ABI variants into parent review candidates while retaining per-binary evidence.

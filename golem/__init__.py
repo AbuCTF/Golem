@@ -1,6 +1,6 @@
 """Golem — agent-driven Android emulation and instrumentation harness."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 from golem.acquire import pull_from_play
 from golem.context import ContextTracker, HealthMonitor

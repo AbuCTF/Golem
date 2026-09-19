@@ -23,7 +23,7 @@ works on arch, debian/ubuntu, fedora, opensuse, void, alpine.
 
 flags: `--no-system`, `--no-sdk`, `--no-static`, `--verify`.
 
-The current release is [v0.7.1](https://github.com/AbuCTF/Golem/releases/tag/v0.7.1).
+The current release is [v0.7.2](https://github.com/AbuCTF/Golem/releases/tag/v0.7.2).
 See [CHANGELOG.md](CHANGELOG.md) for the release notes.
 
 The Python package and CLI also use host-native Android SDK paths on Linux,
