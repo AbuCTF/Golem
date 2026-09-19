@@ -1,10 +1,3 @@
-"""Small primary-source seed set for the Android exploit-pattern atlas.
-
-This is infrastructure validation, not the promised large report corpus. The
-larger corpus must be source-attributed, reviewed, deduplicated, and evaluated
-with held-out patterns before it is treated as research coverage.
-"""
-
 from __future__ import annotations
 
 from golem.atlas import ExploitAtlas, ExploitPattern

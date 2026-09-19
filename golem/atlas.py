@@ -1,9 +1,3 @@
-"""Bounded Android exploit-pattern retrieval and reproduction contracts.
-
-The atlas is data-only. It does not fetch reports, execute reproduction steps,
-or turn a pattern match into a vulnerability verdict.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -110,8 +104,6 @@ CAPABILITIES = frozenset(
     }
 )
 
-# Capabilities that have a concrete Golem surface today. Keeping this separate
-# from the schema vocabulary makes gap analysis honest as the atlas grows.
 GOLEM_SUPPORTED_CAPABILITIES = frozenset(
     {
         "apk_inventory",
@@ -702,8 +694,6 @@ class ReproductionManifest:
 
 
 class ExploitAtlas:
-    """Immutable, deterministic collection with bounded lexical retrieval."""
-
     def __init__(self, patterns: Iterable[ExploitPattern | Mapping[str, Any]]) -> None:
         parsed = tuple(
             (
@@ -856,8 +846,6 @@ class ExploitAtlas:
 
 
 def load_pattern_directory(directory: str | Path) -> tuple[ExploitPattern, ...]:
-    """Load a bounded, non-recursive directory of strict pattern JSON files."""
-
     supplied = Path(directory).expanduser()
     if supplied.is_symlink():
         raise GolemError(

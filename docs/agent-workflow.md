@@ -183,6 +183,7 @@ Start the stdio server with `golem mcp`. The high-level tools are:
 - `golem_experiment`
 - `golem_research_graph`
 - `golem_exploit_atlas`
+- `golem_static_coverage`
 - `golem_scope_policy`
 - `golem_ipc_probe`
 - `golem_api_diff`
@@ -238,3 +239,9 @@ pattern match is context, not evidence, and the tool always returns a neutral
 verdict. Once a real finding has proven and control experiments, validate its
 hash-bound data-only reproduction manifest with `validate_reproduction`. See
 [Android exploit atlas and reproduction contract](exploit-atlas.md).
+
+Use `golem_static_coverage` to page through the complete static work queue and
+retrieve registered source slices without placing the whole decompilation in
+context. Check `gaps` before claiming coverage. `pattern_scanned` only records a
+tool pass; it does not mean the file received semantic review. See
+[Static coverage ledger](static-coverage.md).

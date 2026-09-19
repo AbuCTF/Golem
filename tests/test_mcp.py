@@ -21,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 49
+    assert len(tools) == len(by_name) == 50
 
     expected = {
         "golem_doctor",
@@ -38,6 +38,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_experiment",
         "golem_research_graph",
         "golem_exploit_atlas",
+        "golem_static_coverage",
         "golem_scope_policy",
         "golem_ipc_probe",
         "golem_api_diff",
@@ -197,3 +198,53 @@ def test_mcp_atlas_search_and_gap_analysis_are_data_only():
         "state_differential",
     ]
     assert gaps["verdict"] is None
+
+
+def test_mcp_static_coverage_returns_bounded_neutral_source_slice(tmp_path):
+    from types import SimpleNamespace
+    import zipfile
+
+    from golem.coverage import CoverageLedger, build_static_coverage
+
+    apk = tmp_path / "target.apk"
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr("classes.dex", b"dex\n035\x00")
+    root = tmp_path / "analysis"
+    source = root / "jadx" / "sources" / "com" / "example" / "Target.java"
+    source.parent.mkdir(parents=True)
+    source.write_text("class Target {\n  void run() {}\n}\n")
+    analysis = SimpleNamespace(
+        package_name="com.example",
+        version="1",
+        stages=[
+            {"name": "apktool", "status": "ok"},
+            {"name": "source-scan", "status": "ok"},
+        ],
+        native_analysis=[],
+        activities=[],
+        services=[],
+        receivers=[],
+        providers=[],
+        endpoints=[],
+    )
+    database, _ = build_static_coverage([apk], root, analysis)
+    with CoverageLedger(database) as ledger:
+        item_id = ledger.query(kind="source_file")["items"][0]["id"]
+
+    async def call(arguments):
+        server = create_mcp_server()
+        result = await server.request_handlers[CallToolRequest](CallToolRequest(params={
+            "name": "golem_static_coverage",
+            "arguments": arguments,
+        }))
+        return json.loads(result.root.content[0].text)
+
+    payload = asyncio.run(call({
+        "database": str(database),
+        "action": "slice",
+        "item_id": item_id,
+        "start_line": 2,
+        "line_count": 1,
+    }))
+    assert payload["text"] == "  void run() {}"
+    assert payload["verdict"] is None

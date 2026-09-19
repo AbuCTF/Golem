@@ -5,6 +5,8 @@
 - Added a strict, source-attributed Android exploit-pattern atlas with bounded deterministic retrieval and explicit capability-gap analysis.
 - Added hash-bound data-only reproduction manifests that require target, scope, proven experiment, control, and evidence references without executing recipes or issuing vulnerability verdicts.
 - Exposed safe atlas retrieval and validation through the CLI and MCP, with bounded non-symlink local pattern extensions limited to the CLI.
+- Added an SQLite coverage ledger for every APK entry, decompiled source file, parsed component, discovered endpoint, and analyzed native library, with explicit stage gaps and neutral status semantics.
+- Added bounded coverage queries and registered source slices to the CLI and MCP.
 
 ## v0.7.2 - 2026-09-19
 

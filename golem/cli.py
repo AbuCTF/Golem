@@ -74,6 +74,7 @@ analysis:
   ipc             build or run a policy-gated cross-UID IPC probe
   api-diff        validate or run a policy-gated local API differential plan
   atlas           retrieve exploit patterns and validate reproduction manifests
+  coverage        inspect static-analysis coverage and bounded source slices
   benchmark       build, run, validate, verify, collect, or privately score offline benchmarks
 
 daemon:
@@ -362,7 +363,6 @@ def main():
             p_action.add_argument("--experiment", help="open experiment ID to append evidence-backed events")
         p_action.add_argument("--json", action="store_true")
 
-    # data-only exploit-pattern retrieval and reproduction contracts
     p = sub.add_parser("atlas")
     p.add_argument(
         "--directory",
@@ -384,6 +384,25 @@ def main():
     p_atlas_validate_pattern.add_argument("document")
     p_atlas_validate_reproduction = p_atlas.add_parser("validate-reproduction")
     p_atlas_validate_reproduction.add_argument("document")
+
+    p = sub.add_parser("coverage")
+    p.add_argument("database", help="coverage.sqlite3 from a Golem analysis")
+    p_coverage = p.add_subparsers(dest="coverage_cmd", required=True)
+    p_coverage.add_parser("summary")
+    p_coverage_query = p_coverage.add_parser("query")
+    p_coverage_query.add_argument("--kind")
+    p_coverage_query.add_argument("--status")
+    p_coverage_query.add_argument("--origin")
+    p_coverage_query.add_argument("--text")
+    p_coverage_query.add_argument("--limit", type=int, default=25)
+    p_coverage_query.add_argument("--offset", type=int, default=0)
+    p_coverage_gaps = p_coverage.add_parser("gaps")
+    p_coverage_gaps.add_argument("--limit", type=int, default=100)
+    p_coverage_gaps.add_argument("--offset", type=int, default=0)
+    p_coverage_slice = p_coverage.add_parser("slice")
+    p_coverage_slice.add_argument("item_id")
+    p_coverage_slice.add_argument("--start-line", type=int, default=1)
+    p_coverage_slice.add_argument("--lines", type=int, default=120)
 
     # offline benchmark contracts and evaluator
     p = sub.add_parser("benchmark")
@@ -798,6 +817,38 @@ async def _run(args):
             else:
                 raise GolemError(
                     "atlas_action_invalid", f"unknown atlas action: {action}"
+                )
+        print(json.dumps(payload, indent=2))
+        return
+
+    if args.command == "coverage":
+        from golem.coverage import CoverageLedger
+        from golem.errors import GolemError
+
+        with CoverageLedger(args.database) as ledger:
+            if args.coverage_cmd == "summary":
+                payload = ledger.summary()
+            elif args.coverage_cmd == "query":
+                payload = ledger.query(
+                    kind=args.kind,
+                    status=args.status,
+                    origin=args.origin,
+                    text=args.text,
+                    limit=args.limit,
+                    offset=args.offset,
+                )
+            elif args.coverage_cmd == "gaps":
+                payload = ledger.gaps(limit=args.limit, offset=args.offset)
+            elif args.coverage_cmd == "slice":
+                payload = ledger.source_slice(
+                    args.item_id,
+                    start_line=args.start_line,
+                    line_count=args.lines,
+                )
+            else:
+                raise GolemError(
+                    "coverage_action_invalid",
+                    f"unknown coverage action: {args.coverage_cmd}",
                 )
         print(json.dumps(payload, indent=2))
         return

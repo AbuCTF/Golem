@@ -55,6 +55,8 @@ class APKAnalysis:
     review_signals: list[dict] = field(default_factory=list)
     stages: list[dict] = field(default_factory=list)
     source_files_scanned: int = 0
+    coverage_path: str | None = None
+    coverage_summary: dict = field(default_factory=dict)
     report_path: str | None = None
     packer_info: dict | None = None
     source_dir: Path | None = None
@@ -83,6 +85,11 @@ class APKAnalysis:
         lines.append(f"native libs: {len(self.native_libs)}")
         lines.append(f"chain hypotheses: {len(self.chain_hypotheses)}")
         lines.append(f"review signals: {len(self.review_signals)}")
+        if self.coverage_summary:
+            lines.append(
+                f"coverage: {self.coverage_summary.get('items', 0)} items, "
+                f"{self.coverage_summary.get('gaps', 0)} gaps"
+            )
         incomplete = [stage["name"] for stage in self.stages if stage["status"] != "ok"]
         if incomplete:
             lines.append(f"incomplete stages: {', '.join(incomplete)}")
@@ -96,6 +103,8 @@ class APKAnalysis:
             "version": self.version,
             "apk_paths": self.apk_paths,
             "report_path": self.report_path,
+            "coverage_path": self.coverage_path,
+            "coverage_summary": self.coverage_summary,
             "source_dir": str(self.source_dir) if self.source_dir else None,
             "resources_dir": str(self.resources_dir) if self.resources_dir else None,
             "split_resource_dirs": self.split_resource_dirs,
@@ -223,6 +232,14 @@ async def analyze_apks(
 
     analysis.ipc_probe_plan = build_static_ipc_probe_plan(analysis)
     _build_chain_hypotheses(analysis)
+
+    from golem.coverage import build_static_coverage
+
+    coverage_path, coverage_summary = await asyncio.to_thread(
+        build_static_coverage, apks, out, analysis
+    )
+    analysis.coverage_path = str(coverage_path)
+    analysis.coverage_summary = coverage_summary
 
     report_path = out / "analysis.json"
     analysis.report_path = str(report_path)

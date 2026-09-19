@@ -56,7 +56,7 @@ package "Target Preparation" as analysis #16213e {
 
 package "Interface Layer" as iface #16213e {
     component "**CLI**\nargparse · human + JSON output\ntarget/doctor/instrument/checkpoint/..." as cli
-    component "**MCP Server**\n49 bounded tools · stdio transport\nbackground jobs + structured errors" as mcp
+    component "**MCP Server**\n50 bounded tools · stdio transport\nbackground jobs + structured errors" as mcp
     component "**JSON-RPC Daemon**\nlocal socket · TCP fallback on Windows\n~/.golem/golem.sock or 127.0.0.1:48761" as daemon
 }
 

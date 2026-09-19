@@ -258,6 +258,7 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Traffic interception** | mitmproxy with tmpfs CA cert install for Android 11+ |
 | **Play acquisition** | Latest/version-pinned `gplaydl` downloads, split validation, hashes, ABI inventory, versioned workspaces |
 | **Static analysis** | Whole split-set JADX plus apktool Smali, APKiD, redacted secret locations, endpoints, manifest security context, source-linked review queue |
+| **Coverage ledger** | Queryable APK-entry, Java/Kotlin/Smali/JS/HTML, component, endpoint, and native inventory with explicit stage gaps and bounded source retrieval |
 | **Device personas** | 6 real device profiles, 6 carriers, seeded PRNG for consistent fingerprints |
 | **Evidence store** | Screenshot, traffic, Frida, shell, observe capture with index |
 | **Health monitoring** | Battery, memory, disk, u2 responsiveness, periodic checks |
@@ -266,7 +267,7 @@ async with GolemHuntSession("hunt-opensea-001", persona_seed="opensea-a") as hun
 | **Experiment ledger** | Persistent hypotheses, preconditions, actions, observations, evidence links, and explicit outcomes |
 | **Exploit atlas** | Bounded source-attributed Android attack patterns, capability-gap analysis, reviewed local extensions, and hash-bound reproduction manifests without automatic verdicts |
 | **Offline benchmarks** | Deterministic public Android reference corpus, bounded APK inventory and observation adapters, closed trusted-adapter runs, hash-bound provenance, private deterministic scoring, parent deduplication, and evidence-backed chains |
-| **MCP server** | 49 acquisition, analysis, exploit-atlas, experiment, benchmark, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
+| **MCP server** | 50 acquisition, analysis, coverage, exploit-atlas, experiment, benchmark, job, UI, runtime, Frida, proxy, health, and evidence tools over stdio; long jobs can be polled or cancelled and large reports default to bounded summaries |
 | **JSON-RPC daemon** | Local Unix socket server (loopback TCP fallback on Windows) for persistent session management |
 | **BBP bridge** | GolemHuntSession for bug-bounty harness integration |
 

@@ -219,6 +219,51 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_static_coverage",
+                description="Inspect a Golem static-analysis coverage ledger, retrieve explicit gaps, or read a bounded registered source slice. Inventory and pattern-scan status never imply semantic review or a vulnerability verdict.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "database": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["summary", "query", "gaps", "slice"],
+                        },
+                        "kind": {"type": "string"},
+                        "status": {"type": "string"},
+                        "origin": {"type": "string"},
+                        "text": {"type": "string", "maxLength": 500},
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "default": 25,
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 10000000,
+                            "default": 0,
+                        },
+                        "item_id": {"type": "string"},
+                        "start_line": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10000000,
+                            "default": 1,
+                        },
+                        "line_count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "default": 120,
+                        },
+                    },
+                    "required": ["database", "action"],
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
                 name="golem_scope_policy",
                 description="Inspect or preflight a machine-enforced scope policy. Policy installation is deliberately excluded from the agent-facing MCP surface. Once a human applies a policy, consequential Session operations share the same gate.",
                 inputSchema={
@@ -971,6 +1016,45 @@ def create_mcp_server():
                     raise GolemError(
                         "atlas_action_invalid", f"unknown atlas action: {action}"
                     )
+                return [
+                    TextContent(
+                        type="text", text=json.dumps(payload, indent=2, default=str)
+                    )
+                ]
+
+            if name == "golem_static_coverage":
+                from golem.coverage import CoverageLedger
+                from golem.errors import GolemError
+
+                action = arguments["action"]
+                with CoverageLedger(arguments["database"]) as ledger:
+                    if action == "summary":
+                        payload = ledger.summary()
+                    elif action == "query":
+                        payload = ledger.query(
+                            kind=arguments.get("kind"),
+                            status=arguments.get("status"),
+                            origin=arguments.get("origin"),
+                            text=arguments.get("text"),
+                            limit=arguments.get("limit", 25),
+                            offset=arguments.get("offset", 0),
+                        )
+                    elif action == "gaps":
+                        payload = ledger.gaps(
+                            limit=arguments.get("limit", 100),
+                            offset=arguments.get("offset", 0),
+                        )
+                    elif action == "slice":
+                        payload = ledger.source_slice(
+                            arguments.get("item_id", ""),
+                            start_line=arguments.get("start_line", 1),
+                            line_count=arguments.get("line_count", 120),
+                        )
+                    else:
+                        raise GolemError(
+                            "coverage_action_invalid",
+                            f"unknown coverage action: {action}",
+                        )
                 return [
                     TextContent(
                         type="text", text=json.dumps(payload, indent=2, default=str)
