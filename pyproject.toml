@@ -7,7 +7,7 @@ name = "golem"
 version = "0.7.2"
 description = "Agent-driven Android emulation and instrumentation harness"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
 authors = [{name = "Abdur Rahman", email = "aburahman918@gmail.com"}]
 
 dependencies = [

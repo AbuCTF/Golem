@@ -82,6 +82,55 @@ def test_addon_bounds_raw_bodies_with_current_mitmproxy_api():
     assert len(addon.flows[0].response_body) == 5_000_000
 
 
+def test_addon_keeps_requests_that_never_receive_a_response():
+    request = type("Request", (), {
+        "raw_content": b"stream request",
+        "headers": {},
+        "method": "POST",
+        "pretty_url": "https://example.test/stream",
+        "pretty_host": "example.test",
+        "path": "/stream",
+        "timestamp_start": 1.0,
+    })()
+    flow = type("Flow", (), {"id": "stream", "request": request})()
+
+    addon = GolemAddon()
+    addon.request(flow)
+
+    assert len(addon.flows) == 1
+    assert addon.flows[0].status_code is None
+    assert addon.flows[0].request_body == b"stream request"
+
+
+def test_addon_captures_bounded_websocket_messages():
+    request = type("Request", (), {
+        "raw_content": None,
+        "headers": {},
+        "method": "GET",
+        "pretty_url": "wss://example.test/socket",
+        "pretty_host": "example.test",
+        "path": "/socket",
+        "timestamp_start": 1.0,
+    })()
+    message = type("Message", (), {
+        "content": b"w" * 5_000_001,
+        "from_client": True,
+        "timestamp": 2.0,
+    })()
+    websocket = type("WebSocket", (), {"messages": [message]})()
+    flow = type("Flow", (), {
+        "id": "socket",
+        "request": request,
+        "websocket": websocket,
+    })()
+
+    addon = GolemAddon()
+    addon.websocket_message(flow)
+
+    assert len(addon.websocket_messages) == 1
+    assert len(addon.websocket_messages[0].content) == 5_000_000
+
+
 def test_apex_install_does_not_treat_not_found_as_service_ready(monkeypatch):
     rounds = 0
 

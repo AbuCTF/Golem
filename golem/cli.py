@@ -1470,11 +1470,20 @@ async def _run(args):
                     from pathlib import Path
                     output = Path(args.output).expanduser().resolve()
                     output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_text(json.dumps([
-                        flow.to_dict(include_bodies=args.include_bodies)
-                        for flow in proxy.flows
-                    ], indent=2))
-                    print(f"saved {len(proxy.flows)} flows to {output}")
+                    output.write_text(json.dumps({
+                        "flows": [
+                            flow.to_dict(include_bodies=args.include_bodies)
+                            for flow in proxy.flows
+                        ],
+                        "websocket_messages": [
+                            message.to_dict(include_content=args.include_bodies)
+                            for message in proxy.websocket_messages
+                        ],
+                    }, indent=2))
+                    print(
+                        f"saved {len(proxy.flows)} flows and "
+                        f"{len(proxy.websocket_messages)} WebSocket messages to {output}"
+                    )
                 print("proxy stopped, device restored")
 
         elif cmd == "diff":

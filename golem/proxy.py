@@ -70,6 +70,27 @@ class CapturedFlow:
         return data
 
 
+@dataclass
+class CapturedWebSocketMessage:
+    flow_id: str
+    url: str
+    from_client: bool
+    content: bytes
+    timestamp: float
+
+    def to_dict(self, *, include_content: bool = False) -> dict:
+        data = {
+            "flow_id": self.flow_id,
+            "url": self.url,
+            "direction": "client_to_server" if self.from_client else "server_to_client",
+            "content_len": len(self.content),
+            "timestamp": self.timestamp,
+        }
+        if include_content:
+            data["content_base64"] = base64.b64encode(self.content).decode()
+        return data
+
+
 class GolemAddon:
     """mitmproxy addon that captures traffic and applies filters."""
 
@@ -81,50 +102,96 @@ class GolemAddon:
         self._filters = filters or []
         self._on_ready = on_ready
         self._max_flows = 10000
+        self._max_websocket_messages = 20000
         self._paused = False
+        self._flows_by_id: dict[str, CapturedFlow] = {}
+        self.websocket_messages: list[CapturedWebSocketMessage] = []
 
     def running(self):
         if self._on_ready:
             self._on_ready()
 
-    def response(self, flow):
+    def _matches(self, flow) -> bool:
+        if not self._filters:
+            return True
+        return any(
+            pattern in flow.request.pretty_host or pattern in flow.request.path
+            for pattern in self._filters
+        )
+
+    def request(self, flow):
         if self._paused:
             return
+        if not self._matches(flow):
+            return
+        self._capture_request(flow)
 
-        if self._filters:
-            matched = False
-            for f in self._filters:
-                if f in flow.request.pretty_host or f in flow.request.path:
-                    matched = True
-                    break
-            if not matched:
-                return
+    def response(self, flow):
+        if self._paused or not self._matches(flow):
+            return
 
         req = flow.request
         resp = flow.response
+        captured = self._flows_by_id.get(flow.id) or self._capture_request(flow)
+        captured.status_code = resp.status_code if resp else None
+        captured.response_headers = dict(resp.headers) if resp else None
+        captured.response_body = _bounded_content(resp, 5_000_000) if resp else None
+        captured.duration = (
+            resp.timestamp_end - req.timestamp_start
+            if resp and resp.timestamp_end
+            else None
+        )
+        captured.content_type = resp.headers.get("content-type") if resp else None
 
+        if self._on_flow:
+            self._on_flow(captured)
+
+    def websocket_message(self, flow):
+        if self._paused or not self._matches(flow) or not flow.websocket.messages:
+            return
+        message = flow.websocket.messages[-1]
+        content = message.content
+        if isinstance(content, str):
+            content = content.encode()
+        captured = CapturedWebSocketMessage(
+            flow_id=flow.id,
+            url=flow.request.pretty_url,
+            from_client=message.from_client,
+            content=bytes(content[:5_000_000]),
+            timestamp=message.timestamp,
+        )
+        self.websocket_messages.append(captured)
+        if len(self.websocket_messages) > self._max_websocket_messages:
+            self.websocket_messages = self.websocket_messages[-self._max_websocket_messages:]
+
+    def _capture_request(self, flow) -> CapturedFlow:
+        existing = self._flows_by_id.get(flow.id)
+        if existing:
+            return existing
+        req = flow.request
         captured = CapturedFlow(
             id=flow.id,
             method=req.method,
             url=req.pretty_url,
             host=req.pretty_host,
             path=req.path,
-            status_code=resp.status_code if resp else None,
+            status_code=None,
             request_headers=dict(req.headers),
             request_body=_bounded_content(req, 1_000_000),
-            response_headers=dict(resp.headers) if resp else None,
-            response_body=_bounded_content(resp, 5_000_000) if resp else None,
+            response_headers=None,
+            response_body=None,
             timestamp=req.timestamp_start,
-            duration=(resp.timestamp_end - req.timestamp_start) if resp and resp.timestamp_end else None,
-            content_type=resp.headers.get("content-type") if resp else None,
+            duration=None,
+            content_type=None,
         )
-
+        self._flows_by_id[flow.id] = captured
         self.flows.append(captured)
         if len(self.flows) > self._max_flows:
+            removed = self.flows[:-self._max_flows]
             self.flows = self.flows[-self._max_flows:]
-
-        if self._on_flow:
-            self._on_flow(captured)
+            for item in removed:
+                self._flows_by_id.pop(item.id, None)
+        return captured
 
     def pause(self):
         self._paused = True
@@ -134,6 +201,8 @@ class GolemAddon:
 
     def clear(self):
         self.flows.clear()
+        self._flows_by_id.clear()
+        self.websocket_messages.clear()
 
     def search(self, pattern: str) -> list[CapturedFlow]:
         """Search flows by URL, body, or header content."""
@@ -251,6 +320,10 @@ class ProxyServer:
     @property
     def flows(self) -> list[CapturedFlow]:
         return self.addon.flows
+
+    @property
+    def websocket_messages(self) -> list[CapturedWebSocketMessage]:
+        return self.addon.websocket_messages
 
     @property
     def is_running(self) -> bool:
