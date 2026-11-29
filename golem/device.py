@@ -494,6 +494,9 @@ def create_device(name: str, spec: str, **kwargs) -> Device:
         "avd:pixel_7:33"    → AVD with device profile and API level
         "physical:SERIAL"   → physical device by ADB serial
         "usb"               → first USB-connected device
+        "redroid"           → native arm64 Android via redroid on the local arm64 host
+        "redroid:sage"      → redroid on a remote arm64 host (SSH alias "sage")
+        "redroid:sage:name" → …with an explicit container name
     """
     parts = spec.split(":")
     backend = parts[0]
@@ -508,6 +511,11 @@ def create_device(name: str, spec: str, **kwargs) -> Device:
         return PhysicalDevice(name, serial=spec.split(":", 1)[1])
     elif backend == "usb":
         return PhysicalDevice(name, serial=_find_usb_device())
+    elif backend == "redroid":
+        from golem.fabric import RedroidDevice
+        host = parts[1] if len(parts) > 1 and parts[1] else None
+        cname = parts[2] if len(parts) > 2 else f"golem-{name}"
+        return RedroidDevice(name=cname, host=host, **kwargs)
     else:
         raise ValueError(f"unknown device backend: {backend}")
 

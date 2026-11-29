@@ -21,7 +21,7 @@ def test_mcp_advertises_complete_agent_workflow():
     tools = asyncio.run(list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert len(tools) == len(by_name) == 52
+    assert len(tools) == len(by_name) == 53
 
     expected = {
         "golem_doctor",
@@ -30,6 +30,7 @@ def test_mcp_advertises_complete_agent_workflow():
         "golem_target_prepare",
         "golem_install",
         "golem_app_info",
+        "golem_fixture",
         "golem_deeplink",
         "golem_logcat",
         "golem_checkpoint",

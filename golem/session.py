@@ -7,14 +7,21 @@ device interaction through uiautomator2 + ADB.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import logging
+import mimetypes
 import re
+import shlex
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+
+from PIL import Image
 
 from golem import config
 from golem.context import ContextTracker, HealthMonitor, ScreenDiff
@@ -30,6 +37,9 @@ from golem.runner import run
 
 log = logging.getLogger(__name__)
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_FIXTURE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,126}$")
+_COORD_TAP_RE = re.compile(r"^xy:(\d+),(\d+)$")
+_ADB_TEXT_LIMIT = 4096
 _DISMISSIBLE_SYSTEM_UI_PACKAGES = {
     "com.android.documentsui",
     "com.android.intentresolver",
@@ -38,6 +48,15 @@ _DISMISSIBLE_SYSTEM_UI_PACKAGES = {
     "com.google.android.documentsui",
     "com.google.android.permissioncontroller",
 }
+
+
+def _redact_uri(uri: str) -> str:
+    parts = urlsplit(uri)
+    query = urlencode([
+        (key, "[REDACTED]") for key, _ in parse_qsl(parts.query, keep_blank_values=True)
+    ])
+    fragment = "[REDACTED]" if parts.fragment else ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, fragment))
 
 
 class State(str, Enum):
@@ -60,6 +79,11 @@ class Session:
     """Named testing session bound to a device. Owns uiautomator2 connection."""
 
     DEFAULT_TOLERANCE_MS = 5000
+    U2_CALL_TIMEOUT_SECONDS = 15
+    UI_BOOT_TIMEOUT_SECONDS = 120
+    UI_BOOT_POLL_SECONDS = 1
+    U2_RECOVERY_TIMEOUT_SECONDS = 25
+    SCREENSHOT_TIMEOUT_SECONDS = 30
 
     def __init__(self, name: str, device: Device, *, profile_dir: Path | None = None,
                  device_spec: str = "avd"):
@@ -185,29 +209,59 @@ class Session:
         """Boot device and connect uiautomator2."""
         self._profile_dir.mkdir(parents=True, exist_ok=True)
         self._serial = await self.device.boot()
+        await self._wait_android_boot()
 
         import uiautomator2 as u2
         self._d = u2.connect(self._serial)
-        self._d.settings["wait_timeout"] = 10.0
-        self._d.settings["operation_delay"] = (0.1, 0.1)
-
-        for attempt in range(3):
-            try:
-                _ = self._d.info
-                break
-            except Exception:
-                if attempt == 2:
-                    raise
-                log.debug("u2 health check failed, retrying (%d/3)...", attempt + 1)
-                await asyncio.sleep(2)
-                self._d = u2.connect(self._serial)
-                self._d.settings["wait_timeout"] = 10.0
-                self._d.settings["operation_delay"] = (0.1, 0.1)
+        self._configure_u2()
+        try:
+            _ = await self._u2_retry(lambda: self._d.info, _operation="session launch")
+        except BaseException:
+            self._d = None
+            raise
 
         self._state = State.ACTIVE
         self._save_meta()
         await self._apply_device_fixes()
         log.info("session '%s' launched on %s", self.name, self._serial)
+
+    async def _wait_android_boot(self) -> None:
+        deadline = time.monotonic() + self.UI_BOOT_TIMEOUT_SECONDS
+        last_state = ""
+        last_boot = ""
+        while time.monotonic() < deadline:
+            try:
+                state = await run(
+                    ["adb", "-s", self._serial, "get-state"],
+                    check=False,
+                    timeout=10,
+                )
+                boot = await run(
+                    ["adb", "-s", self._serial, "shell", "getprop", "sys.boot_completed"],
+                    check=False,
+                    timeout=10,
+                )
+                last_state = state.stdout.strip()
+                last_boot = boot.stdout.strip()
+                if state.returncode == 0 and last_state == "device" and last_boot == "1":
+                    return
+            except GolemError as exc:
+                last_state = exc.code
+            await asyncio.sleep(self.UI_BOOT_POLL_SECONDS)
+        raise GolemError(
+            "android_boot_timeout",
+            f"Android device {self._serial} did not become UI-ready within "
+            f"{self.UI_BOOT_TIMEOUT_SECONDS}s",
+            hints=[
+                "Wait for the emulator to finish booting, then retry the UI operation.",
+                "Cold-boot the emulator if sys.boot_completed remains unset.",
+            ],
+            context={
+                "serial": self._serial,
+                "adb_state": last_state,
+                "sys_boot_completed": last_boot,
+            },
+        )
 
     async def _apply_device_fixes(self) -> None:
         """Disable animations without changing app dependencies or platform services."""
@@ -283,24 +337,157 @@ class Session:
             )
         return package
 
-    async def _u2_reconnect(self) -> None:
-        """Reconnect u2 if the connection dropped."""
-        import uiautomator2 as u2
-        await asyncio.sleep(1)
-        self._d = u2.connect(self._serial)
+    def _configure_u2(self) -> None:
+        if self._d is None:
+            return
         self._d.settings["wait_timeout"] = 10.0
         self._d.settings["operation_delay"] = (0.1, 0.1)
 
-    async def _u2_retry(self, fn, *args, **kwargs):
-        """Call a u2 function with automatic reconnect on connection drop."""
-        for attempt in range(3):
+    async def _u2_reconnect(self, *, delay: float = 1) -> None:
+        import uiautomator2 as u2
+        if delay:
+            await asyncio.sleep(delay)
+        self._d = await self._run_blocking(
+            lambda: u2.connect(self._serial),
+            timeout=self.U2_RECOVERY_TIMEOUT_SECONDS,
+        )
+        self._configure_u2()
+
+    @staticmethod
+    def _recoverable_u2_error(exc: BaseException) -> bool:
+        if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)):
+            return True
+        try:
+            from uiautomator2 import exceptions as u2_errors
+        except ImportError:
+            return False
+        recoverable = (
+            u2_errors.ConnectError,
+            u2_errors.HTTPError,
+            u2_errors.LaunchUiAutomationError,
+            u2_errors.UiAutomationNotConnectedError,
+        )
+        if isinstance(exc, recoverable):
+            return True
+        if not isinstance(exc, u2_errors.RPCUnknownError):
+            return False
+        message = str(exc).lower()
+        return any(marker in message for marker in (
+            "uiautomation",
+            "nullpointerexception",
+            "not connected",
+            "server quit",
+        ))
+
+    async def _run_blocking(self, fn, *args, timeout: float, **kwargs):
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+
+        def finish(value=None, error=None):
+            if result.done():
+                return
+            if error is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(value)
+
+        def invoke():
             try:
-                return fn(*args, **kwargs)
-            except (ConnectionError, OSError):
-                if attempt == 2:
+                value = fn(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    loop.call_soon_threadsafe(finish, None, exc)
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    loop.call_soon_threadsafe(finish, value, None)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=invoke, daemon=True).start()
+        return await asyncio.wait_for(result, timeout=timeout)
+
+    async def _stop_u2_server(self) -> None:
+        if self._d is not None:
+            stop = getattr(self._d, "stop_uiautomator", None)
+            if stop is not None:
+                try:
+                    await self._run_blocking(stop, wait=False, timeout=5)
+                except Exception as exc:
+                    log.debug("u2 stop failed during recovery: %s", type(exc).__name__)
+        await run(
+            ["adb", "-s", self._serial, "shell", "pkill", "-f", "com.wetest.uia2.Main"],
+            check=False,
+            timeout=10,
+        )
+
+    async def _recover_u2(self) -> None:
+        if not self._serial:
+            raise GolemError(
+                "ui_automation_recovery_failed",
+                "cannot recover Android UI automation without a device serial",
+            )
+        try:
+            await self._stop_u2_server()
+            await self._u2_reconnect(delay=0)
+            start = getattr(self._d, "start_uiautomator", None)
+            if start is not None:
+                await self._run_blocking(
+                    start,
+                    timeout=self.U2_RECOVERY_TIMEOUT_SECONDS,
+                )
+        except Exception as exc:
+            raise GolemError(
+                "ui_automation_recovery_failed",
+                f"could not restart Android UI automation on {self._serial}",
+                hints=[
+                    "Check for a System UI or application ANR and retry.",
+                    "Cold-boot the emulator if the automation server cannot restart.",
+                ],
+                context={
+                    "serial": self._serial,
+                    "cause": type(exc).__name__,
+                    "cause_code": exc.code if isinstance(exc, GolemError) else None,
+                },
+            ) from exc
+
+    async def _u2_retry(self, fn, *args, _operation: str | None = None, **kwargs):
+        """Call uiautomator2 once, restart a stale server, and retry once."""
+        operation = _operation or getattr(fn, "__name__", "UI operation")
+        recovered = False
+        for attempt in range(2):
+            try:
+                return await self._run_blocking(
+                    fn,
+                    *args,
+                    timeout=self.U2_CALL_TIMEOUT_SECONDS,
+                    **kwargs,
+                )
+            except Exception as exc:
+                if not self._recoverable_u2_error(exc):
                     raise
-                log.debug("u2 connection dropped, reconnecting (%d/3)...", attempt + 1)
-                await self._u2_reconnect()
+                if attempt == 0 and self._serial:
+                    log.warning("%s failed; restarting UI automation once", operation)
+                    await self._recover_u2()
+                    recovered = True
+                    continue
+                code = "ui_call_timeout" if isinstance(exc, asyncio.TimeoutError) else "ui_automation_unavailable"
+                suffix = " after one recovery attempt" if recovered else ""
+                raise GolemError(
+                    code,
+                    f"Android UI automation failed during {operation}{suffix}",
+                    hints=[
+                        "Check for a System UI or application ANR and retry.",
+                        "Cold-boot the emulator if observe and screenshot both fail.",
+                    ],
+                    context={
+                        "serial": self._serial,
+                        "operation": operation,
+                        "cause": type(exc).__name__,
+                        "recovery_attempted": recovered,
+                    },
+                ) from exc
 
     # ── App lifecycle ──
 
@@ -458,17 +645,21 @@ class Session:
             raise GolemError("invalid_uri", "a valid URI with a scheme is required")
         self._authorize("uri.open", "local_write", uri=uri)
         from golem.runner import run
+        command = " ".join([
+            "am start -W -a android.intent.action.VIEW -d",
+            shlex.quote(uri),
+        ])
         result = await run(
-            ["adb", "-s", self._serial, "shell", "am", "start", "-W", "-a",
-             "android.intent.action.VIEW", "-d", uri],
+            ["adb", "-s", self._serial, "shell", command],
             check=False,
             timeout=30,
         )
+        redacted_uri = _redact_uri(uri)
         return {
             "ok": result.returncode == 0 and "Error:" not in result.stdout,
-            "uri": uri,
-            "stdout": result.stdout[-4000:],
-            "stderr": result.stderr[-4000:],
+            "uri": redacted_uri,
+            "stdout": result.stdout.replace(uri, redacted_uri)[-4000:],
+            "stderr": result.stderr.replace(uri, redacted_uri)[-4000:],
             "screen_state": await self.screen_state(),
         }
 
@@ -493,9 +684,9 @@ class Session:
         self._require_active()
         for attempt in range(3):
             try:
-                xml = self._d.dump_hierarchy()
+                xml = await self._u2_retry(self._d.dump_hierarchy)
                 elements = parse_hierarchy(xml, interactive_only=interactive_only)
-                current = self._d.app_current()
+                current = await self._u2_retry(self._d.app_current)
                 self.context.record_screen(
                     activity=current.get("activity", ""),
                     package=current.get("package", ""),
@@ -520,8 +711,8 @@ class Session:
         already observed). After tapping, returns the new screen_state.
         """
         self._require_active()
-        current = self._d.app_current().get("package", "") or None
-        self._authorize("ui.tap", "local_write", package=current)
+        current = (await self._u2_retry(self._d.app_current)).get("package", "") or None
+        self._authorize_ui("ui.tap", current)
         if isinstance(target, Element):
             x, y = target.center
             await self._u2_retry(self._d.click, x, y)
@@ -532,14 +723,25 @@ class Session:
             x, y = elements[target].center
             await self._u2_retry(self._d.click, x, y)
         elif isinstance(target, str):
-            if target.startswith("id:"):
+            coordinate = _COORD_TAP_RE.fullmatch(target)
+            if coordinate:
+                x, y = (int(value) for value in coordinate.groups())
+                info = await self._u2_retry(lambda: self._d.info)
+                width = int(info.get("displayWidth", 0))
+                height = int(info.get("displayHeight", 0))
+                if not (0 <= x < width and 0 <= y < height):
+                    raise GolemError(
+                        "tap_coordinates_out_of_bounds",
+                        f"tap coordinates ({x}, {y}) are outside {width}x{height}",
+                        hints=["Run 'golem screen' or 'golem observe --json' for current bounds."],
+                    )
+                await self._u2_retry(self._d.click, x, y)
+            elif target.startswith("id:"):
                 await self._wait_and_tap_u2(
                     lambda: self._d(resourceId=target[3:]),
                     target, **kwargs)
             else:
-                await self._wait_and_tap_u2(
-                    lambda: self._d(text=target),
-                    target, **kwargs)
+                await self._wait_and_tap_label(target, **kwargs)
         else:
             raise TypeError(f"unsupported target type: {type(target)}")
 
@@ -554,8 +756,8 @@ class Session:
         while True:
             try:
                 sel = selector_fn()
-                if sel.exists:
-                    sel.click(**kwargs)
+                if await self._u2_retry(lambda: sel.exists):
+                    await self._tap_selector(sel, **kwargs)
                     return
                 last_err = None
             except (ConnectionError, OSError) as e:
@@ -568,21 +770,93 @@ class Session:
             raise last_err
         raise LookupError(f"element '{target_desc}' not found within {self.tolerance_ms}ms")
 
+    async def _wait_and_tap_label(self, label: str, **kwargs) -> None:
+        deadline = time.monotonic() + (self.tolerance_ms / 1000)
+        while True:
+            for selector in (self._d(text=label), self._d(description=label)):
+                if await self._u2_retry(lambda item=selector: item.exists):
+                    await self._tap_selector(selector, **kwargs)
+                    return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.3)
+        raise LookupError(f"element '{label}' not found within {self.tolerance_ms}ms")
+
+    async def _tap_selector(self, selector, **kwargs) -> None:
+        info = await self._u2_retry(lambda: selector.info)
+        bounds = info.get("bounds", {})
+        if all(key in bounds for key in ("left", "top", "right", "bottom")):
+            x = (int(bounds["left"]) + int(bounds["right"])) // 2
+            y = (int(bounds["top"]) + int(bounds["bottom"])) // 2
+            await self._u2_retry(self._d.click, x, y)
+            return
+        await self._u2_retry(selector.click, **kwargs)
+
     async def type_text(self, text: str, *, clear: bool = False) -> None:
         """Type text into the currently focused element."""
         self._require_active()
-        current = self._d.app_current().get("package", "") or None
-        self._authorize("ui.type", "local_write", package=current)
-        focused = self._d(focused=True)
-        if focused.exists:
-            if clear:
-                await self._u2_retry(focused.clear_text)
-            await self._u2_retry(focused.set_text, text)
-        else:
-            if clear:
-                await self._u2_retry(self._d.clear_text)
-            await self._u2_retry(self._d.send_keys, text)
+        current = (await self._u2_retry(self._d.app_current)).get("package", "") or None
+        self._authorize_ui("ui.type", current)
+        try:
+            focused = self._d(focused=True)
+            if await self._u2_retry(lambda: focused.exists):
+                if clear:
+                    await self._u2_retry(focused.clear_text)
+                await self._u2_retry(focused.set_text, text)
+            else:
+                if clear:
+                    await self._u2_retry(self._d.clear_text)
+                await self._u2_retry(self._d.send_keys, text)
+        except GolemError as exc:
+            if exc.code != "ui_call_timeout":
+                raise
+            await self._adb_input_text(text, clear=clear)
         self.context.record_action("type", text_length=len(text), clear=clear)
+
+    async def _adb_input_text(self, text: str, *, clear: bool) -> None:
+        if len(text) > _ADB_TEXT_LIMIT:
+            raise GolemError(
+                "ui_text_too_long",
+                f"ADB text fallback is limited to {_ADB_TEXT_LIMIT} characters",
+            )
+
+        commands = []
+        if clear:
+            commands.extend([
+                "input keycombination 113 29",
+                "input keyevent 67",
+            ])
+        encoded = text.replace(" ", "%s")
+        commands.append(f"input text {shlex.quote(encoded)}")
+        payload = " && ".join(commands) + "\nexit\n"
+
+        proc = await asyncio.create_subprocess_exec(
+            "adb", "-s", self._serial, "shell",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(payload.encode()), timeout=30,
+            )
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            await proc.communicate()
+            raise GolemError(
+                "adb_input_timeout",
+                "Android text input fallback did not finish within 30s",
+            ) from exc
+        if proc.returncode:
+            raise GolemError(
+                "adb_input_failed",
+                "Android text input fallback failed",
+                context={
+                    "returncode": proc.returncode,
+                    "stdout": stdout.decode(errors="replace")[-1000:],
+                    "stderr": stderr.decode(errors="replace")[-1000:],
+                },
+            )
 
     async def fill(self, target: int | str | Element, text: str) -> None:
         """Tap a field then type text into it."""
@@ -593,21 +867,32 @@ class Session:
     async def press(self, key: str) -> None:
         """Press a key: back, home, enter, recent, volume_up, volume_down, etc."""
         self._require_active()
-        current = self._d.app_current().get("package", "") or None
+        current = (await self._u2_retry(self._d.app_current)).get("package", "") or None
         if key == "back" and current in _DISMISSIBLE_SYSTEM_UI_PACKAGES:
             self._authorize("ui.dismiss_system", "local_write")
         else:
-            self._authorize("ui.press", "local_write", package=current)
+            self._authorize_ui("ui.press", current)
         await self._u2_retry(self._d.press, key)
         self.context.record_action("press", key=key, package=current)
 
     async def swipe(self, direction: str = "up", *, scale: float = 0.6) -> None:
         """Swipe in a direction: up, down, left, right."""
         self._require_active()
-        current = self._d.app_current().get("package", "") or None
-        self._authorize("ui.swipe", "local_write", package=current)
+        current = (await self._u2_retry(self._d.app_current)).get("package", "") or None
+        self._authorize_ui("ui.swipe", current)
         await self._u2_retry(self._d.swipe_ext, direction, scale=scale)
         self.context.record_action("swipe", direction=direction)
+
+    def _authorize_ui(self, action: str, package: str | None) -> None:
+        if package in _DISMISSIBLE_SYSTEM_UI_PACKAGES:
+            self._authorize("ui.system", "local_write", actor_package=package)
+            return
+        try:
+            self._authorize(action, "local_write", package=package)
+        except GolemError as exc:
+            if exc.code != "policy_denied" or exc.context.get("reason") != "package_out_of_scope":
+                raise
+            self._authorize("ui.system", "local_write", actor_package=package)
 
     async def scroll_to(self, text: str, *, max_swipes: int = 10) -> Element | None:
         """Scroll down until element with text is found."""
@@ -628,8 +913,8 @@ class Session:
         self._require_active()
         for attempt in range(3):
             try:
-                current = self._d.app_current()
-                info = self._d.info
+                current = await self._u2_retry(self._d.app_current)
+                info = await self._u2_retry(lambda: self._d.info)
                 return {
                     "activity": current.get("activity", ""),
                     "package": current.get("package", ""),
@@ -645,30 +930,103 @@ class Session:
 
     async def current_activity(self) -> str:
         self._require_active()
-        return self._d.app_current().get("activity", "")
+        return (await self._u2_retry(self._d.app_current)).get("activity", "")
 
     async def current_package(self) -> str:
         self._require_active()
-        return self._d.app_current().get("package", "")
+        return (await self._u2_retry(self._d.app_current)).get("package", "")
 
     # ── Screenshots ──
+
+    @staticmethod
+    def _valid_png(payload: bytes) -> bool:
+        if len(payload) < 32 or not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        try:
+            with Image.open(io.BytesIO(payload)) as image:
+                if image.format != "PNG" or image.width < 1 or image.height < 1:
+                    return False
+                image.verify()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    async def _adb_screenshot(self) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            "adb", "-s", self._serial, "exec-out", "screencap", "-p",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self.SCREENSHOT_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=3)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+            raise
+        except asyncio.TimeoutError as exc:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=3)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+            raise GolemError(
+                "adb_screenshot_timeout",
+                f"ADB screenshot did not finish within {self.SCREENSHOT_TIMEOUT_SECONDS}s",
+                context={"serial": self._serial},
+            ) from exc
+        if proc.returncode:
+            raise GolemError(
+                "adb_screenshot_failed",
+                "ADB screenshot failed",
+                context={
+                    "serial": self._serial,
+                    "returncode": proc.returncode,
+                    "stderr": stderr.decode(errors="replace")[-1000:],
+                },
+            )
+        if not self._valid_png(stdout):
+            raise GolemError(
+                "adb_screenshot_invalid",
+                "ADB returned an invalid PNG screenshot",
+                context={"serial": self._serial, "byte_count": len(stdout)},
+            )
+        return stdout
 
     async def screenshot(self, path: str | None = None) -> bytes:
         """Take a screenshot. Returns PNG bytes. Optionally saves to path."""
         self._require_active()
-        for attempt in range(3):
+        failures = []
+        png_bytes = b""
+        try:
+            img = await self._u2_retry(self._d.screenshot, _operation="screenshot")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            if not self._valid_png(png_bytes):
+                raise ValueError("uiautomator2 returned an invalid PNG")
+        except Exception as exc:
+            failures.append(f"uiautomator2:{type(exc).__name__}")
+            log.warning("uiautomator2 screenshot failed; falling back to ADB")
             try:
-                img = self._d.screenshot()
-                break
-            except (ConnectionError, OSError):
-                if attempt == 2:
-                    raise
-                log.debug("u2 connection dropped in screenshot, reconnecting...")
-                await self._u2_reconnect()
-        import io
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        png_bytes = buf.getvalue()
+                png_bytes = await self._adb_screenshot()
+            except Exception as fallback_exc:
+                failures.append(f"adb:{type(fallback_exc).__name__}")
+                raise GolemError(
+                    "screenshot_unavailable",
+                    "could not capture a valid Android screenshot",
+                    hints=[
+                        "Check that the device is online and unlocked.",
+                        "Cold-boot the emulator if both UI automation and ADB screencap fail.",
+                    ],
+                    context={"serial": self._serial, "failures": failures},
+                ) from fallback_exc
         if path:
             Path(path).write_bytes(png_bytes)
             log.info("screenshot saved to %s", path)
@@ -773,6 +1131,44 @@ class Session:
             hints=["Check the local path and device storage permissions."],
         )
 
+    async def fixture_push(self, local_path: str, *, name: str | None = None) -> dict:
+        self._require_active()
+        source = Path(local_path).expanduser().resolve()
+        if not source.is_file():
+            raise GolemError("fixture_not_found", f"fixture file not found: {source}")
+        size = source.stat().st_size
+        if size > 64 * 1024 * 1024:
+            raise GolemError(
+                "fixture_too_large",
+                "fixture files are limited to 64 MiB",
+                context={"path": str(source), "size": size},
+            )
+        remote_name = name or source.name
+        if not _FIXTURE_NAME_RE.fullmatch(remote_name):
+            raise GolemError(
+                "fixture_name_invalid",
+                "fixture names may contain letters, digits, dots, dashes, and underscores",
+            )
+        device_path = f"/sdcard/Download/golem-{remote_name}"
+        self._authorize(
+            "fixture.write",
+            "local_write",
+            local_path=str(source),
+            device_path=device_path,
+        )
+        await run(
+            ["adb", "-s", self._serial, "push", str(source), device_path],
+            timeout=120,
+            error_code="fixture_push_failed",
+        )
+        return {
+            "local_path": str(source),
+            "device_path": device_path,
+            "size": size,
+            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "mime_type": mimetypes.guess_type(remote_name)[0] or "application/octet-stream",
+        }
+
     async def pull(self, remote: str, local: str) -> None:
         self._require_active()
         local_path = str(Path(local).expanduser().resolve())
@@ -848,7 +1244,7 @@ class Session:
         self._require_active()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            current = self._d.app_current().get("activity", "")
+            current = (await self._u2_retry(self._d.app_current)).get("activity", "")
             if activity in current:
                 return True
             await asyncio.sleep(0.5)
@@ -945,6 +1341,32 @@ class Session:
             context={"pid": pid},
         )
 
+    async def _pid_for_package(self, package: str) -> int:
+        package = self._validate_package(package)
+        result = await run(
+            ["adb", "-s", self._serial, "shell", "ps", "-A", "-o", "PID,NAME"],
+            check=False,
+            timeout=15,
+        )
+        secondary = None
+        for line in result.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            pid, name = int(parts[0]), parts[1]
+            if name == package:
+                return pid
+            if secondary is None and name.startswith(f"{package}:"):
+                secondary = pid
+        if secondary is not None:
+            return secondary
+        raise GolemError(
+            "frida_package_pid_unresolved",
+            f"cannot find a running process for {package}",
+            hints=["Launch the package first, or use spawn instrumentation."],
+            context={"package": package},
+        )
+
     async def frida_attach(self, target: str | int) -> None:
         """Attach Frida to a running process."""
         self._require_active()
@@ -962,7 +1384,8 @@ class Session:
         if not hasattr(self, "_frida") or self._frida is None:
             self._frida = FridaBridge(self._serial, session_name=self.name)
         await self._frida.ensure_server()
-        await self._frida.attach(target, package_hint=target_package)
+        attach_target = target if isinstance(target, int) else await self._pid_for_package(target_package)
+        await self._frida.attach(attach_target, package_hint=target_package)
         self._instrument_package = target_package
 
     async def frida_spawn(self, package: str) -> int:
@@ -1012,7 +1435,8 @@ class Session:
             self._frida.resume(pid)
             self._instrument_package = package
         else:
-            await self._frida.attach(package, package_hint=package)
+            pid = await self._pid_for_package(package)
+            await self._frida.attach(pid, package_hint=package)
             await self._frida.load_scripts(*script_names)
             self._instrument_package = package
         return {

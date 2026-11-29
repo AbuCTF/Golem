@@ -44,6 +44,7 @@ app management:
   stop            stop a running app
   app-info        show installed paths, version, and running processes
   app-clear       reset an app's private state
+  fixture         stage a bounded synthetic file in Downloads
   deeplink        open a URI through Android's VIEW intent
   logcat          clear or dump a bounded runtime log window
   apps            list installed apps
@@ -133,7 +134,7 @@ def main():
     # tap
     p = sub.add_parser("tap")
     p.add_argument("name")
-    p.add_argument("target", help="element index, text, or id:resource_id")
+    p.add_argument("target", help="element index, text, id:resource_id, or xy:x,y")
 
     # type
     p = sub.add_parser("type")
@@ -195,6 +196,13 @@ def main():
     p = sub.add_parser("app-clear")
     p.add_argument("name")
     p.add_argument("package")
+
+    # fixture
+    p = sub.add_parser("fixture")
+    p.add_argument("name")
+    p.add_argument("local_path")
+    p.add_argument("--name", dest="remote_name")
+    p.add_argument("--json", action="store_true")
 
     # deeplink
     p = sub.add_parser("deeplink")
@@ -1385,6 +1393,14 @@ async def _run(args):
             session = await pool.get(args.name, launch=True)
             await session.app_clear(args.package)
             print(f"cleared {args.package}")
+
+        elif cmd == "fixture":
+            session = await pool.get(args.name, launch=True)
+            result = await session.fixture_push(args.local_path, name=args.remote_name)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"staged {result['device_path']} ({result['size']} bytes)")
 
         elif cmd == "deeplink":
             session = await pool.get(args.name, launch=True)

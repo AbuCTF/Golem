@@ -462,12 +462,12 @@ def create_mcp_server():
             ),
             Tool(
                 name="golem_tap",
-                description="Tap a UI element by index (from observe), text label, or resource ID (prefix with id:). Returns new screen state.",
+                description="Tap by observed index, text, resource ID (id:name), or bounded coordinates (xy:x,y). Returns new screen state.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "session": {"type": "string"},
-                        "target": {"description": "Element index (int), text string, or 'id:resource_id'"},
+                        "target": {"description": "Element index, text, id:resource_id, or xy:x,y"},
                     },
                     "required": ["session", "target"],
                 },
@@ -603,6 +603,19 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="golem_fixture",
+                description="Stage one bounded synthetic test file in Android Downloads under a policy-gated path.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "local_path": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["session", "local_path"],
+                },
+            ),
+            Tool(
                 name="golem_deeplink",
                 description="Open a URI through Android's VIEW intent and return Activity Manager plus resulting-screen diagnostics.",
                 inputSchema={
@@ -627,7 +640,7 @@ def create_mcp_server():
             ),
             Tool(
                 name="golem_frida_load",
-                description="Atomically spawn or attach and load Frida scripts. Available: network_monitor, ssl_bypass, root_bypass, emulator_bypass, crypto_monitor, webview_dump, intent_intercept, sharedprefs_monitor.",
+                description="Atomically spawn or attach and load Frida scripts. Available scripts are returned by golem_frida_scripts; built-ins include network, TLS, root/emulator, crypto, WebView, intent, preferences, file-write, screen-capture, and React Native bundle tracing.",
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -1419,6 +1432,12 @@ def create_mcp_server():
             elif name == "golem_app_clear":
                 await session.app_clear(arguments["package"])
                 return [TextContent(type="text", text=json.dumps({"ok": True, "package": arguments["package"], "cleared": True}))]
+
+            elif name == "golem_fixture":
+                result = await session.fixture_push(
+                    arguments["local_path"], name=arguments.get("name"),
+                )
+                return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif name == "golem_deeplink":
                 result = await session.open_uri(arguments["uri"])
