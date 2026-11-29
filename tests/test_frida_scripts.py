@@ -77,3 +77,27 @@ def test_bypass_scripts_do_not_reenter_overridden_methods():
     assert "this.init(km" not in ssl
     assert "this.exists.call(this)" not in root
     assert "this.exists.call(this)" not in emulator
+
+
+def test_file_write_trace_reports_canonical_targets_and_calls_saved_overloads():
+    script = (SCRIPTS / "file_write_trace.js").read_text()
+
+    assert "getCanonicalPath" in script
+    assert "getAbsolutePath" in script
+    assert "fileConstructor.call(this, file)" in script
+    assert "fileModeConstructor.call(this, file, append)" in script
+    assert "return this.$init(" not in script
+
+
+def test_react_native_bundle_trace_covers_file_asset_and_network_loaders():
+    script = (SCRIPTS / "react_native_bundle_trace.js").read_text()
+
+    for loader in (
+        "createFileLoader",
+        "createAssetLoader",
+        "createCachedBundleFromNetworkLoader",
+    ):
+        assert loader in script
+    assert "fileLoader.call(this" in script
+    assert "assetLoader.call(this" in script
+    assert "networkLoader.call(this" in script
