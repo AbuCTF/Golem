@@ -95,6 +95,8 @@ async def prepare_target(
     run_static: bool = True,
     include_extras: bool = True,
     timeout: float = 1800,
+    stage_timeouts: dict[str, float] | None = None,
+    timeout_scale: float | None = None,
 ) -> TargetResult:
     """Acquire the latest app, analyze all splits, and emit an execution plan."""
     root = (
@@ -124,7 +126,10 @@ async def prepare_target(
         version_label = str(acquisition.version_code or "unknown")
         static_dir = root / "static" / version_label
         analysis = await analyze_apks(
-            acquisition.install_set, output_dir=str(static_dir)
+            acquisition.install_set,
+            output_dir=str(static_dir),
+            stage_timeouts=stage_timeouts,
+            timeout_scale=timeout_scale,
         )
 
     actions = _next_actions(acquisition, analysis)

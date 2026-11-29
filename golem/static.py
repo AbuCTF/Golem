@@ -20,8 +20,49 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from golem import config
-from golem.errors import GolemError
+from golem.errors import CommandError, GolemError
 from golem.runner import executable, run, run_bounded
+
+_MIB = 1024 * 1024
+
+
+def _total_input_mb(apks: list[Path]) -> float:
+    total = 0
+    for path in apks:
+        try:
+            total += path.stat().st_size
+        except OSError:
+            continue
+    return total / _MIB
+
+
+def _resolve_timeouts(
+    apks: list[Path],
+    *,
+    overrides: dict[str, float] | None = None,
+    scale: float | None = None,
+) -> dict[str, float]:
+    """Resolve every static stage's effective timeout from input size, env, and overrides."""
+    overrides = overrides or {}
+    input_mb = _total_input_mb(apks)
+    return {
+        stage: config.resolve_stage_timeout(
+            stage, input_mb, override=overrides.get(stage), scale=scale,
+        )
+        for stage in config.STAGE_TIMEOUT_DEFAULTS
+    }
+
+
+def _record_stage_exception(analysis: "APKAnalysis", name: str, exc: BaseException) -> None:
+    """Record an unexpected stage exception without letting it cancel its siblings."""
+    code = exc.code if isinstance(exc, GolemError) else type(exc).__name__
+    log.warning("static stage %s failed: %s", name, code)
+    analysis.stages.append({
+        "name": name,
+        "status": "failed",
+        "error": "timeout" if code == "command_timeout" else code,
+        "message": str(exc)[:500],
+    })
 
 log = logging.getLogger(__name__)
 
@@ -90,10 +131,31 @@ class APKAnalysis:
                 f"coverage: {self.coverage_summary.get('items', 0)} items, "
                 f"{self.coverage_summary.get('gaps', 0)} gaps"
             )
-        incomplete = [stage["name"] for stage in self.stages if stage["status"] != "ok"]
-        if incomplete:
-            lines.append(f"incomplete stages: {', '.join(incomplete)}")
+        failed = [stage for stage in self.stages if stage.get("status") == "failed"]
+        if failed:
+            lines.append("stage failures: " + ", ".join(
+                f"{stage['name']} ({stage.get('error', 'failed')})" for stage in failed
+            ))
+        degraded = [
+            stage["name"] for stage in self.stages
+            if stage.get("status") in {"warnings", "missing"}
+        ]
+        if degraded:
+            lines.append(f"degraded stages: {', '.join(degraded)}")
         return "\n".join(lines)
+
+    def has_stage_failures(self) -> bool:
+        """True when a stage failed outright (timeout or crash), so results are partial."""
+        return any(stage.get("status") == "failed" for stage in self.stages)
+
+    def stage_health(self) -> str:
+        """Worst stage status: 'failed', 'warnings', or 'ok' (missing optional tools count as warnings)."""
+        statuses = {stage.get("status") for stage in self.stages}
+        if "failed" in statuses:
+            return "failed"
+        if statuses & {"warnings", "missing"}:
+            return "warnings"
+        return "ok"
 
     def agent_summary(self, *, limit: int = 25) -> dict:
         """Return a bounded MCP/agent payload while preserving full results on disk."""
@@ -154,7 +216,11 @@ async def analyze_apk(apk_path: str, *, output_dir: str | None = None) -> APKAna
 
 
 async def analyze_apks(
-    apk_paths: list[str], *, output_dir: str | None = None
+    apk_paths: list[str],
+    *,
+    output_dir: str | None = None,
+    stage_timeouts: dict[str, float] | None = None,
+    timeout_scale: float | None = None,
 ) -> APKAnalysis:
     """Run static analysis over a complete base/split install set."""
     if not apk_paths:
@@ -204,18 +270,30 @@ async def analyze_apks(
     else:
         input_manifest.write_text(json.dumps(expected_inputs, indent=2) + "\n")
 
-    # Run stages concurrently where possible
-    await asyncio.gather(
-        _run_apktool_set(apks, out, analysis),
-        _run_jadx(apks, out, analysis),
-        _run_apkid(apk, analysis),
+    timeouts = _resolve_timeouts(apks, overrides=stage_timeouts, scale=timeout_scale)
+
+    # Run the independent decode/scan stages concurrently. A failure in one (e.g. an apktool
+    # timeout) must never cancel the others, so each stage records its own outcome and the gather
+    # captures any unexpected exception as an isolated stage failure instead of aborting the run.
+    stage_specs = [
+        ("apktool", _run_apktool_set(apks, out, analysis, timeout=timeouts["apktool"])),
+        ("jadx", _run_jadx(apks, out, analysis, timeout=timeouts["jadx"])),
+        ("apkid", _run_apkid(apk, analysis, timeout=timeouts["apkid"])),
+    ]
+    outcomes = await asyncio.gather(
+        *(coro for _, coro in stage_specs), return_exceptions=True
     )
-    await _run_hermes(out, analysis)
+    for (name, _), outcome in zip(stage_specs, outcomes):
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, BaseException):
+            _record_stage_exception(analysis, name, outcome)
+    await _run_hermes(out, analysis, timeout=timeouts["hermes"])
 
     # Scan JADX Java and apktool Smali together. The Smali pass preserves
     # visibility when JADX cannot reconstruct an obfuscated or malformed method.
     if analysis.source_dir or analysis.resources_dir:
-        await _scan_sources(out, analysis)
+        await _scan_sources(out, analysis, timeout=timeouts["scan"])
 
     await _analyze_native_libs(apks, out, analysis)
 
@@ -252,10 +330,12 @@ async def analyze_apks(
 
 
 async def _run_apktool_set(
-    apks: list[Path], out: Path, analysis: APKAnalysis
+    apks: list[Path], out: Path, analysis: APKAnalysis, *, timeout: float | None = None
 ) -> None:
     """Decode the base plus every split manifest/Smali tree."""
-    await _run_apktool(apks[0], out, analysis)
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("apktool", _total_input_mb(apks))
+    await _run_apktool(apks[0], out, analysis, timeout=timeout)
     if len(apks) == 1 or not _cmd_exists("apktool"):
         return
 
@@ -283,12 +363,21 @@ async def _run_apktool_set(
 
     async def decode(apk: Path, destination: Path) -> dict:
         async with semaphore:
-            result = await _run_with_progress(
-                f"apktool:{apk.name}",
-                ["apktool", "d", str(apk), "-o", str(destination), "-f"],
-                check=False,
-                timeout=600,
-            )
+            try:
+                result = await _run_with_progress(
+                    f"apktool:{apk.name}",
+                    ["apktool", "d", str(apk), "-o", str(destination), "-f"],
+                    check=False,
+                    timeout=timeout,
+                )
+            except CommandError as exc:
+                return {
+                    "apk": str(apk),
+                    "output": str(destination),
+                    "returncode": exc.context.get("returncode") or -1,
+                    "error": "timeout" if exc.code == "command_timeout" else exc.code,
+                    "stderr_tail": (exc.context.get("stderr_tail") or "")[-1000:],
+                }
         return {
             "apk": str(apk),
             "output": str(destination),
@@ -313,13 +402,18 @@ async def _run_apktool_set(
         "name": "apktool-splits",
         "status": "ok" if not failed else "warnings",
         "duration_seconds": round(time.monotonic() - started, 2),
+        "timeout_seconds": round(timeout, 1),
         "decoded": len(successful),
         "failed": failed,
     })
 
 
-async def _run_apktool(apk: Path, out: Path, analysis: APKAnalysis) -> None:
+async def _run_apktool(
+    apk: Path, out: Path, analysis: APKAnalysis, *, timeout: float | None = None
+) -> None:
     """Decompile resources and manifest with apktool."""
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("apktool", _total_input_mb([apk]))
     apktool_dir = out / "apktool"
     complete = apktool_dir / ".golem-complete"
     if complete.exists():
@@ -337,17 +431,30 @@ async def _run_apktool(apk: Path, out: Path, analysis: APKAnalysis) -> None:
         return
 
     started = time.monotonic()
-    result = await _run_with_progress(
-        "apktool",
-        ["apktool", "d", str(apk), "-o", str(apktool_dir), "-f"],
-        check=False,
-        timeout=600,
-    )
+    try:
+        result = await _run_with_progress(
+            "apktool",
+            ["apktool", "d", str(apk), "-o", str(apktool_dir), "-f"],
+            check=False,
+            timeout=timeout,
+        )
+    except CommandError as exc:
+        log.warning("apktool stage ended: %s", exc.code)
+        analysis.stages.append({
+            "name": "apktool",
+            "status": "failed",
+            "error": "timeout" if exc.code == "command_timeout" else exc.code,
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "timeout_seconds": round(timeout, 1),
+            "stderr_tail": (exc.context.get("stderr_tail") or "")[-1000:],
+        })
+        return
     if result.returncode != 0:
         log.warning("apktool failed: %s", result.stderr[:200])
         analysis.stages.append({
-            "name": "apktool", "status": "failed",
+            "name": "apktool", "status": "failed", "error": "nonzero_exit",
             "duration_seconds": round(time.monotonic() - started, 2),
+            "timeout_seconds": round(timeout, 1),
             "stderr_tail": result.stderr[-1000:],
         })
         return
@@ -357,6 +464,7 @@ async def _run_apktool(apk: Path, out: Path, analysis: APKAnalysis) -> None:
     analysis.stages.append({
         "name": "apktool", "status": "ok",
         "duration_seconds": round(time.monotonic() - started, 2),
+        "timeout_seconds": round(timeout, 1),
     })
     log.info("apktool decompiled to %s", apktool_dir)
 
@@ -365,8 +473,16 @@ def _safe_stage_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value)[:120] or "split"
 
 
-async def _run_jadx(apks: list[Path], out: Path, analysis: APKAnalysis) -> None:
+def _has_java(tree: Path) -> bool:
+    return tree.exists() and any(tree.rglob("*.java"))
+
+
+async def _run_jadx(
+    apks: list[Path], out: Path, analysis: APKAnalysis, *, timeout: float | None = None
+) -> None:
     """Decompile all base and split DEX files into one searchable tree."""
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("jadx", _total_input_mb(apks))
     jadx_dir = out / "jadx"
     complete = jadx_dir / ".golem-complete"
     if complete.exists():
@@ -374,8 +490,19 @@ async def _run_jadx(apks: list[Path], out: Path, analysis: APKAnalysis) -> None:
         analysis.source_dir = jadx_dir
         analysis.stages.append({"name": "jadx", "status": "ok", "cached": True})
         return
+    # Resume: a prior run that died mid-decompilation (timeout, OOM, kill) can leave a usable but
+    # unmarked Java tree. Reuse it rather than spending hours redoing finished work; mark it reusable.
+    if _has_java(jadx_dir):
+        log.warning("reusing partial jadx output at %s (no completion marker)", jadx_dir)
+        complete.write_text("partial\n")
+        analysis.source_dir = jadx_dir
+        analysis.stages.append({
+            "name": "jadx", "status": "warnings", "partial": True, "cached": True,
+            "hint": "reused partial source from an interrupted prior run",
+        })
+        return
     if jadx_dir.exists():
-        log.warning("removing incomplete jadx stage at %s", jadx_dir)
+        log.warning("removing empty jadx stage at %s", jadx_dir)
         shutil.rmtree(jadx_dir)
 
     if not _cmd_exists("jadx"):
@@ -384,43 +511,107 @@ async def _run_jadx(apks: list[Path], out: Path, analysis: APKAnalysis) -> None:
         return
 
     started = time.monotonic()
-    result = await _run_with_progress(
-        "jadx",
-        ["jadx", *[str(apk) for apk in apks], "-d", str(jadx_dir),
-         "--no-res", "--threads-count", "4"],
-        check=False,
-        timeout=1800,
-    )
+    try:
+        result = await _run_with_progress(
+            "jadx",
+            ["jadx", *[str(apk) for apk in apks], "-d", str(jadx_dir),
+             "--no-res", "--threads-count", "4"],
+            check=False,
+            timeout=timeout,
+        )
+    except CommandError as exc:
+        # On a timeout, salvage whatever source jadx already wrote and mark it reusable so a rerun
+        # continues instead of restarting a multi-hour decompilation from scratch.
+        salvaged = _has_java(jadx_dir)
+        if salvaged:
+            complete.write_text("partial\n")
+            analysis.source_dir = jadx_dir
+        log.warning("jadx stage ended: %s (partial source retained: %s)", exc.code, salvaged)
+        analysis.stages.append({
+            "name": "jadx",
+            "status": "warnings" if salvaged else "failed",
+            "error": "timeout" if exc.code == "command_timeout" else exc.code,
+            "partial": salvaged,
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "timeout_seconds": round(timeout, 1),
+            "hint": "raise --stage-timeout jadx=<seconds> or GOLEM_TIMEOUT_JADX for a very large app",
+        })
+        return
+
     status = "ok" if result.returncode == 0 else "warnings"
     if result.returncode != 0:
         log.warning("jadx had warnings: %s", result.stderr[:200])
 
     analysis.source_dir = jadx_dir
-    if jadx_dir.exists() and any(jadx_dir.rglob("*.java")):
+    if _has_java(jadx_dir):
         complete.write_text("ok\n")
     analysis.stages.append({
         "name": "jadx", "status": status,
         "duration_seconds": round(time.monotonic() - started, 2),
+        "timeout_seconds": round(timeout, 1),
         "stderr_tail": result.stderr[-1000:] if result.stderr else "",
     })
     log.info("jadx decompiled to %s", jadx_dir)
 
 
-async def _run_apkid(apk: Path, analysis: APKAnalysis) -> None:
+_APKID_ERROR_MARKERS = ("timeouterror", "traceback (most recent call last)", "scanning timed out")
+
+
+def _apkid_scan_errors(stderr: str, stdout: str) -> list[str]:
+    """Detect scanner errors (e.g. a yara.TimeoutError) that apkid hides behind a zero exit code."""
+    errors = []
+    haystack = f"{stderr}\n{stdout}".lower()
+    for marker in _APKID_ERROR_MARKERS:
+        if marker in haystack:
+            errors.append(marker)
+    return errors
+
+
+async def _run_apkid(apk: Path, analysis: APKAnalysis, *, timeout: float | None = None) -> None:
     """Detect packers, obfuscators, and protections with APKiD."""
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("apkid", _total_input_mb([apk]))
     if not _cmd_exists("apkid"):
         analysis.stages.append({"name": "apkid", "status": "missing", "hint": "install apkid"})
         return
 
-    result = await run(["apkid", "-j", str(apk)], check=False, timeout=300)
+    try:
+        result = await run(["apkid", "-j", str(apk)], check=False, timeout=timeout)
+    except CommandError as exc:
+        analysis.stages.append({
+            "name": "apkid", "status": "failed",
+            "error": "timeout" if exc.code == "command_timeout" else exc.code,
+            "timeout_seconds": round(timeout, 1),
+            "stderr_tail": (exc.context.get("stderr_tail") or "")[-1000:],
+        })
+        return
+
     try:
         analysis.packer_info = json.loads(result.stdout)
-        analysis.stages.append({"name": "apkid", "status": "ok"})
     except json.JSONDecodeError:
-        analysis.stages.append({"name": "apkid", "status": "failed"})
+        analysis.stages.append({
+            "name": "apkid", "status": "failed", "error": "unparsable_output",
+            "returncode": result.returncode,
+            "stderr_tail": result.stderr[-1000:],
+        })
+        return
+
+    # apkid can exit 0 while a yara scan timed out; the traceback is the only signal. Surface it
+    # instead of reporting a clean success on partial results.
+    scan_errors = _apkid_scan_errors(result.stderr, result.stdout)
+    if scan_errors:
+        analysis.stages.append({
+            "name": "apkid", "status": "warnings", "error": "scanner_error",
+            "scan_errors": scan_errors,
+            "stderr_tail": result.stderr[-1000:],
+        })
+        return
+    analysis.stages.append({"name": "apkid", "status": "ok"})
 
 
-async def _run_hermes(out: Path, analysis: APKAnalysis) -> None:
+async def _run_hermes(out: Path, analysis: APKAnalysis, *, timeout: float | None = None) -> None:
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("hermes", 0)
     roots = [path for path in [analysis.resources_dir] if path]
     roots.extend(Path(path) for path in analysis.split_resource_dirs)
     bundles = []
@@ -483,7 +674,7 @@ async def _run_hermes(out: Path, analysis: APKAnalysis) -> None:
         result = await run_bounded(
             ["hbc-decompiler", str(bundle), str(output)],
             check=False,
-            timeout=1800,
+            timeout=timeout,
             max_output_bytes=64 * 1024,
         )
         results.append(
@@ -585,13 +776,17 @@ _COMBINED_REVIEW_PATTERN = re.compile("|".join(
 ))
 
 
-async def _scan_sources(source_dir: Path, analysis: APKAnalysis) -> None:
+async def _scan_sources(
+    source_dir: Path, analysis: APKAnalysis, *, timeout: float | None = None
+) -> None:
     """Collect source-linked signals using ripgrep acceleration when available."""
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("scan", 0)
     started = time.monotonic()
     accelerator = "python"
     if executable("rg"):
         try:
-            await _scan_sources_ripgrep(source_dir, analysis)
+            await _scan_sources_ripgrep(source_dir, analysis, timeout=timeout)
             accelerator = "ripgrep"
         except GolemError as exc:
             log.warning("ripgrep source scan failed, using Python fallback: %s", exc)
@@ -707,8 +902,12 @@ def _scan_sources_python(source_dir: Path, analysis: APKAnalysis) -> None:
     analysis.sdk_packages = sorted(sdk_packages)
 
 
-async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None:
+async def _scan_sources_ripgrep(
+    source_dir: Path, analysis: APKAnalysis, *, timeout: float | None = None
+) -> None:
     """Use ripgrep JSON output to scan large source trees efficiently."""
+    if timeout is None:
+        timeout = config.resolve_stage_timeout("scan", 0)
     secret_pattern = "|".join(f"(?:{pattern})" for pattern, _ in _SECRET_PATTERNS)
     endpoint_pattern = "|".join(f"(?:{pattern.pattern})" for pattern in _ENDPOINT_PATTERNS)
     review_pattern = "|".join(
@@ -725,7 +924,7 @@ async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None
         if ignore_case:
             command.insert(-2, "--ignore-case")
         command.append(str(source_dir))
-        result = await run(command, check=False, timeout=600)
+        result = await run(command, check=False, timeout=timeout)
         if result.returncode not in {0, 1}:
             raise GolemError(
                 "source_scan_failed",
@@ -742,7 +941,7 @@ async def _scan_sources_ripgrep(source_dir: Path, analysis: APKAnalysis) -> None
                 "--glob", "*.htm", str(source_dir),
             ],
             check=False,
-            timeout=300,
+            timeout=timeout,
         ),
         search(secret_pattern, ignore_case=True),
         search(endpoint_pattern, ignore_case=True),

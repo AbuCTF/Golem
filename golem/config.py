@@ -55,6 +55,52 @@ MAX_SESSIONS = 4
 ADB_CONNECT_TIMEOUT = 30
 EMULATOR_BOOT_TIMEOUT = 300
 
+# Static-analysis stage timeouts. Each entry is (floor_seconds, seconds_per_input_mb, ceiling_seconds):
+# the effective timeout grows with the total APK-set size and a GOLEM_TIMEOUT_SCALE multiplier (raise it
+# on a loaded host), while an absolute GOLEM_TIMEOUT_<STAGE> env var — or a CLI --stage-timeout flag —
+# overrides the scaled value outright. The old flat 600s apktool limit was too short for a 150 MB base.
+STAGE_TIMEOUT_DEFAULTS: dict[str, tuple[float, float, float]] = {
+    "apktool": (900.0, 6.0, 7200.0),
+    "jadx": (1800.0, 12.0, 21600.0),
+    "apkid": (300.0, 2.0, 3600.0),
+    "hermes": (1800.0, 4.0, 10800.0),
+    "scan": (600.0, 1.5, 3600.0),
+}
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def stage_timeout_scale() -> float:
+    return _env_float("GOLEM_TIMEOUT_SCALE") or 1.0
+
+
+def resolve_stage_timeout(
+    stage: str,
+    input_mb: float,
+    *,
+    override: float | None = None,
+    scale: float | None = None,
+) -> float:
+    """Resolve a static stage's timeout: explicit override > env override > size-scaled default."""
+    if override and override > 0:
+        return float(override)
+    env_override = _env_float(f"GOLEM_TIMEOUT_{stage.upper()}")
+    if env_override:
+        return env_override
+    floor, per_mb, ceiling = STAGE_TIMEOUT_DEFAULTS.get(stage, (600.0, 2.0, 3600.0))
+    scale = scale if scale and scale > 0 else stage_timeout_scale()
+    effective = (floor + per_mb * max(input_mb, 0.0)) * scale
+    return float(max(60.0, min(effective, ceiling * max(scale, 1.0))))
+
 
 def ensure_dirs():
     for d in (GOLEM_HOME, PROFILES_DIR, ARTIFACTS_DIR):

@@ -10,6 +10,34 @@ import sys
 
 from golem import __version__
 
+
+def _parse_stage_timeouts(items: list[str]) -> dict[str, float]:
+    """Parse repeated --stage-timeout STAGE=SECONDS flags into a validated override map."""
+    from golem.config import STAGE_TIMEOUT_DEFAULTS
+    from golem.errors import GolemError
+
+    overrides: dict[str, float] = {}
+    for item in items or []:
+        stage, sep, raw = item.partition("=")
+        stage = stage.strip().lower()
+        if not sep or stage not in STAGE_TIMEOUT_DEFAULTS:
+            raise GolemError(
+                "invalid_stage_timeout",
+                f"--stage-timeout expects STAGE=SECONDS with STAGE in "
+                f"{sorted(STAGE_TIMEOUT_DEFAULTS)}, got {item!r}",
+            )
+        try:
+            seconds = float(raw)
+        except ValueError as exc:
+            raise GolemError(
+                "invalid_stage_timeout", f"stage timeout for {stage} must be a number, got {raw!r}",
+            ) from exc
+        if seconds <= 0:
+            raise GolemError("invalid_stage_timeout", f"stage timeout for {stage} must be positive")
+        overrides[stage] = seconds
+    return overrides
+
+
 HELP_TEXT = """\
 usage: golem [options] <command> [<args>]
 
@@ -546,6 +574,14 @@ def main():
     p = sub.add_parser("analyze")
     p.add_argument("apk", nargs="+", help="base APK followed by any split APKs")
     p.add_argument("--output", "-o", help="output directory")
+    p.add_argument(
+        "--stage-timeout", action="append", default=[], metavar="STAGE=SECONDS",
+        help="override a static stage timeout, e.g. --stage-timeout apktool=1800 (repeatable)",
+    )
+    p.add_argument(
+        "--timeout-scale", type=float,
+        help="multiply every size-scaled static-stage timeout (use >1 on a loaded host)",
+    )
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
     # doctor
@@ -579,6 +615,14 @@ def main():
     p.add_argument("--version-code", type=int, help="specific version code (latest when omitted)")
     p.add_argument("--no-static", action="store_true", help="acquire only")
     p.add_argument("--no-extras", action="store_true")
+    p.add_argument(
+        "--stage-timeout", action="append", default=[], metavar="STAGE=SECONDS",
+        help="override a static stage timeout, e.g. --stage-timeout apktool=1800 (repeatable)",
+    )
+    p.add_argument(
+        "--timeout-scale", type=float,
+        help="multiply every size-scaled static-stage timeout (use >1 on a loaded host)",
+    )
     p.add_argument("--session", help="install and launch in this session, creating it when absent")
     p.add_argument("--device", default="avd", help="device spec used when creating --session")
     p.add_argument("--headed", action="store_true", help="show a newly created emulator")
@@ -1197,6 +1241,8 @@ async def _run(args):
             version_code=args.version_code,
             run_static=not args.no_static,
             include_extras=not args.no_extras,
+            stage_timeouts=_parse_stage_timeouts(args.stage_timeout),
+            timeout_scale=args.timeout_scale,
         )
         payload = result.to_dict()
         if args.session:
@@ -1218,6 +1264,8 @@ async def _run(args):
                     "screen_state": state,
                 }
         print(json.dumps(payload, indent=2, default=str) if args.json else result.summary())
+        if result.analysis is not None and result.analysis.has_stage_failures():
+            raise SystemExit(3)
         return
 
     if args.command == "ipc" and args.ipc_cmd == "build":
@@ -1609,8 +1657,15 @@ async def _run(args):
 
         elif cmd == "analyze":
             from golem.static import analyze_apks
-            result = await analyze_apks(args.apk, output_dir=args.output)
+            result = await analyze_apks(
+                args.apk,
+                output_dir=args.output,
+                stage_timeouts=_parse_stage_timeouts(args.stage_timeout),
+                timeout_scale=args.timeout_scale,
+            )
             print(json.dumps(result.to_dict(), indent=2, default=str) if args.json else result.summary())
+            if result.has_stage_failures():
+                raise SystemExit(3)
 
 
 async def _cmd_sdk(args):

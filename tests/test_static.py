@@ -272,7 +272,7 @@ def test_apktool_stage_decodes_every_split(tmp_path, monkeypatch):
     output.mkdir()
     analysis = APKAnalysis(apk_path=str(base))
 
-    async def base_stage(apk, out, target):
+    async def base_stage(apk, out, target, **kwargs):
         target.resources_dir = out / "apktool"
         target.resources_dir.mkdir()
 

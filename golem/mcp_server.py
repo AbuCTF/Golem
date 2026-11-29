@@ -73,7 +73,7 @@ def create_mcp_server():
             ),
             Tool(
                 name="golem_static_analyze",
-                description="Analyze a complete base/split APK set with apktool, JADX, APKiD, manifest mapping, endpoint/secret discovery, and source-linked security review signals. Pattern matches are explicitly not reported as vulnerabilities.",
+                description="Analyze a complete base/split APK set with apktool, JADX, APKiD, manifest mapping, endpoint/secret discovery, and source-linked security review signals. Stages run independently and each reports its own status, duration_seconds, and timeout_seconds in the returned 'stages'; a failed stage yields partial (not aborted) results. Pattern matches are explicitly not reported as vulnerabilities.",
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -81,6 +81,8 @@ def create_mcp_server():
                         "output": {"type": "string", "description": "Optional analysis directory"},
                         "full": {"type": "boolean", "default": False, "description": "Embed every finding instead of returning a bounded summary and full report path"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                        "stage_timeouts": {"type": "object", "description": "Per-stage timeout override in seconds, e.g. {\"apktool\": 1800, \"jadx\": 7200}; stages: apktool, jadx, apkid, hermes, scan", "additionalProperties": {"type": "number"}},
+                        "timeout_scale": {"type": "number", "description": "Multiply every size-scaled stage timeout (use >1 on a loaded host)"},
                         "background": {"type": "boolean", "default": False, "description": "Return a job ID immediately for long analyses"},
                     },
                     "required": ["apks"],
@@ -99,6 +101,8 @@ def create_mcp_server():
                         "version_code": {"type": "integer", "description": "Omit for latest"},
                         "run_static": {"type": "boolean", "default": True},
                         "include_extras": {"type": "boolean", "default": True},
+                        "stage_timeouts": {"type": "object", "description": "Per-stage static timeout override in seconds, e.g. {\"apktool\": 1800, \"jadx\": 7200}; stages: apktool, jadx, apkid, hermes, scan", "additionalProperties": {"type": "number"}},
+                        "timeout_scale": {"type": "number", "description": "Multiply every size-scaled static-stage timeout (use >1 on a loaded host)"},
                         "session": {"type": "string", "description": "Optional session to create/reuse, install into, and launch"},
                         "device_spec": {"type": "string", "default": "avd"},
                         "headless": {"type": "boolean", "default": True},
@@ -865,7 +869,10 @@ def create_mcp_server():
                 from golem.static import analyze_apks
                 async def analyze_operation():
                     result = await analyze_apks(
-                        arguments["apks"], output_dir=arguments.get("output")
+                        arguments["apks"],
+                        output_dir=arguments.get("output"),
+                        stage_timeouts=arguments.get("stage_timeouts"),
+                        timeout_scale=arguments.get("timeout_scale"),
                     )
                     return (
                         result.to_dict()
@@ -890,6 +897,8 @@ def create_mcp_server():
                         version_code=arguments.get("version_code"),
                         run_static=arguments.get("run_static", True),
                         include_extras=arguments.get("include_extras", True),
+                        stage_timeouts=arguments.get("stage_timeouts"),
+                        timeout_scale=arguments.get("timeout_scale"),
                     )
                     payload = (
                         result.to_dict()
