@@ -49,6 +49,7 @@ class TargetResult:
                     f"static report: {self.analysis.report_path}",
                 ]
             )
+            lines.extend(self.analysis.stage_status_lines())
         lines.append("next actions:")
         for index, action in enumerate(self.next_actions[:8], 1):
             lines.append(f"  {index}. {action['action']}")

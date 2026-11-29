@@ -131,6 +131,12 @@ class APKAnalysis:
                 f"coverage: {self.coverage_summary.get('items', 0)} items, "
                 f"{self.coverage_summary.get('gaps', 0)} gaps"
             )
+        lines.extend(self.stage_status_lines())
+        return "\n".join(lines)
+
+    def stage_status_lines(self) -> list[str]:
+        """Human-readable lines naming failed and degraded stages (empty when every stage is ok)."""
+        lines = []
         failed = [stage for stage in self.stages if stage.get("status") == "failed"]
         if failed:
             lines.append("stage failures: " + ", ".join(
@@ -142,7 +148,7 @@ class APKAnalysis:
         ]
         if degraded:
             lines.append(f"degraded stages: {', '.join(degraded)}")
-        return "\n".join(lines)
+        return lines
 
     def has_stage_failures(self) -> bool:
         """True when a stage failed outright (timeout or crash), so results are partial."""
@@ -161,6 +167,7 @@ class APKAnalysis:
         """Return a bounded MCP/agent payload while preserving full results on disk."""
         return {
             "ok": True,
+            "stage_health": self.stage_health(),
             "package_name": self.package_name,
             "version": self.version,
             "apk_paths": self.apk_paths,

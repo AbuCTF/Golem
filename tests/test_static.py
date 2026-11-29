@@ -373,6 +373,7 @@ def test_agent_summary_is_bounded_and_points_to_full_report():
     summary = analysis.agent_summary(limit=2)
 
     assert summary["report_path"] == "/tmp/analysis.json"
+    assert summary["stage_health"] == "ok"
     assert len(summary["top_exported_components"]) == 2
     assert len(summary["top_review_signals"]) == 2
     assert summary["counts"]["review_signals"] == 7
