@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import socket
 import base64
+import gzip
+import json
 
 import pytest
 
 from golem.proxy import (
     CapturedFlow,
+    CapturedWebSocketMessage,
     GolemAddon,
     ProxyServer,
     _install_apex_cert,
@@ -45,13 +48,120 @@ def test_captured_flow_only_exports_bodies_when_requested():
         response_body=b"response",
         timestamp=1.0,
         duration=0.2,
-        content_type="application/json",
+        content_type="text/plain",
     )
 
     assert "request_body_base64" not in flow.to_dict()
     exported = flow.to_dict(include_bodies=True)
     assert base64.b64decode(exported["request_body_base64"]) == b"request"
     assert base64.b64decode(exported["response_body_base64"]) == b"response"
+
+
+def test_captured_flow_redacts_credentials_from_evidence():
+    flow = CapturedFlow(
+        id="1",
+        method="POST",
+        url="https://example.test/signup?code=123&mode=test",
+        host="example.test",
+        path="/signup?code=123&mode=test",
+        status_code=403,
+        request_headers={
+            "Authorization": "Bearer secret",
+            "X-Venice-Client-Attestation": "signed secret",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        request_body=b"email=user%40example.test&password=hunter2",
+        response_headers={
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+            "Set-Cookie": "session=secret",
+        },
+        response_body=gzip.compress(json.dumps({
+            "message": "denied",
+            "session_id": "secret",
+            "nested": {"access_token": "secret"},
+        }).encode()),
+        timestamp=1.0,
+        duration=0.2,
+        content_type="application/json",
+    )
+
+    exported = flow.to_dict(include_bodies=True)
+    request = base64.b64decode(exported["request_body_base64"]).decode()
+    response = json.loads(base64.b64decode(exported["response_body_base64"]))
+
+    assert exported["request_headers"]["Authorization"] == "[REDACTED]"
+    assert exported["request_headers"]["X-Venice-Client-Attestation"] == "[REDACTED]"
+    assert exported["response_headers"]["Set-Cookie"] == "[REDACTED]"
+    assert "code=%5BREDACTED%5D" in exported["url"]
+    assert "mode=test" in exported["url"]
+    assert "password=%5BREDACTED%5D" in request
+    assert "user%40example.test" in request
+    assert response == {
+        "message": "denied",
+        "session_id": "[REDACTED]",
+        "nested": {"access_token": "[REDACTED]"},
+    }
+
+
+def test_websocket_export_redacts_structured_secrets():
+    message = CapturedWebSocketMessage(
+        flow_id="1",
+        url="wss://example.test/socket?access_token=secret",
+        from_client=True,
+        content=b'{"type":"auth","token":"secret","value":"kept"}',
+        timestamp=1.0,
+    )
+
+    exported = message.to_dict(include_content=True)
+    content = json.loads(base64.b64decode(exported["content_base64"]))
+
+    assert "access_token=%5BREDACTED%5D" in exported["url"]
+    assert content == {"type": "auth", "token": "[REDACTED]", "value": "kept"}
+
+
+def test_multipart_and_event_stream_exports_redact_structured_secrets():
+    boundary = "fixture-boundary"
+    request = (
+        f"--{boundary}\r\n"
+        'content-disposition: form-data; name="password"\r\n\r\n'
+        "secret\r\n"
+        f"--{boundary}\r\n"
+        'content-disposition: form-data; name="note"\r\n\r\n'
+        "kept\r\n"
+        f"--{boundary}--\r\n"
+    ).encode()
+    response = (
+        b'event: ready\n'
+        b'data: {"token":"secret","message":"kept"}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    flow = CapturedFlow(
+        id="1",
+        method="POST",
+        url="https://example.test/stream",
+        host="example.test",
+        path="/stream",
+        status_code=200,
+        request_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        request_body=request,
+        response_headers={"Content-Type": "text/event-stream"},
+        response_body=response,
+        timestamp=1.0,
+        duration=0.2,
+        content_type="text/event-stream",
+    )
+
+    exported = flow.to_dict(include_bodies=True)
+    redacted_request = base64.b64decode(exported["request_body_base64"])
+    redacted_response = base64.b64decode(exported["response_body_base64"])
+
+    assert b"secret" not in redacted_request
+    assert b"[REDACTED]" in redacted_request
+    assert b"kept" in redacted_request
+    assert b'"token":"[REDACTED]"' in redacted_response
+    assert b'"message":"kept"' in redacted_response
+    assert b"data: [DONE]" in redacted_response
 
 
 def test_addon_bounds_raw_bodies_with_current_mitmproxy_api():

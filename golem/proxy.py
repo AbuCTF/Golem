@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import json
 import logging
+import re
 import shlex
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +30,132 @@ PROXY_IGNORE_HOSTS = [
     r".*\.tenor\.com", r".*\.android\.com", r".*\.google\.[a-z]+",
     r".*\.googlevideo\.com", r".*\.gvt[0-9]+\.com", r".*\.1e100\.net",
 ]
+
+_REDACTED = "[REDACTED]"
+_SECRET_HEADERS = {
+    "authorization", "cookie", "proxy-authorization", "set-cookie",
+    "x-api-key", "api-key", "x-auth-token", "x-access-token",
+}
+_SECRET_KEYS = re.compile(
+    r"(?:^|[_-])(access[_-]?token|api[_-]?key|attestation|authorization|auth[_-]?token|"
+    r"client[_-]?secret|code|cookie|credential|jwt|nonce|pass(?:word)?|"
+    r"refresh[_-]?token|secret|session(?:[_-]?id)?|token)(?:$|[_-])",
+    re.IGNORECASE,
+)
+
+
+def _secret_key(value: str) -> bool:
+    return bool(_SECRET_KEYS.search(value))
+
+
+def _redact_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if headers is None:
+        return None
+    return {
+        key: _REDACTED
+        if key.lower() in _SECRET_HEADERS or _secret_key(key)
+        else value
+        for key, value in headers.items()
+    }
+
+
+def _redact_url(value: str) -> str:
+    parts = urlsplit(value)
+    if not parts.query:
+        return value
+    query = urlencode([
+        (key, _REDACTED if _secret_key(key) else item)
+        for key, item in parse_qsl(parts.query, keep_blank_values=True)
+    ])
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def _redact_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _REDACTED if _secret_key(str(key)) else _redact_json(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json(item) for item in value]
+    return value
+
+
+def _decode_body(body: bytes, headers: dict[str, str] | None) -> bytes | None:
+    encoding = next(
+        (value for key, value in (headers or {}).items() if key.lower() == "content-encoding"),
+        "",
+    ).lower().strip()
+    if not encoding or encoding == "identity":
+        return body
+    try:
+        if encoding == "gzip":
+            return gzip.decompress(body)
+        if encoding == "deflate":
+            return zlib.decompress(body)
+        if encoding == "br":
+            import brotli
+            return brotli.decompress(body)
+        if encoding == "zstd":
+            import zstandard
+            return zstandard.ZstdDecompressor().decompress(body)
+    except Exception:
+        return None
+    return None
+
+
+def _redact_body(
+    body: bytes | None,
+    headers: dict[str, str] | None,
+    content_type: str | None,
+) -> bytes | None:
+    if body is None:
+        return None
+    decoded = _decode_body(body, headers)
+    if decoded is None:
+        return _REDACTED.encode()
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    try:
+        if media_type == "application/json" or decoded.lstrip().startswith((b"{", b"[")):
+            value = json.loads(decoded)
+            return json.dumps(_redact_json(value), separators=(",", ":")).encode()
+        if media_type == "application/x-www-form-urlencoded":
+            pairs = parse_qsl(decoded.decode(), keep_blank_values=True)
+            return urlencode([
+                (key, _REDACTED if _secret_key(key) else value)
+                for key, value in pairs
+            ]).encode()
+        if media_type == "multipart/form-data":
+            boundary = re.search(r"boundary=([^;]+)", content_type or "", re.IGNORECASE)
+            if not boundary:
+                return _REDACTED.encode()
+            marker = b"--" + boundary.group(1).strip('"').encode()
+            parts = []
+            for part in decoded.split(marker):
+                head, separator, payload = part.partition(b"\r\n\r\n")
+                name = re.search(br'name="([^"]+)"', head, re.IGNORECASE)
+                if separator and name and _secret_key(name.group(1).decode(errors="replace")):
+                    payload = _REDACTED.encode() + (b"\r\n" if payload.endswith(b"\r\n") else b"")
+                parts.append(head + separator + payload)
+            return marker.join(parts)
+        if media_type == "text/event-stream":
+            lines = []
+            for line in decoded.splitlines(keepends=True):
+                prefix, separator, payload = line.partition(b":")
+                if prefix == b"data" and separator and payload.strip() not in {b"", b"[DONE]"}:
+                    try:
+                        value = json.loads(payload.strip())
+                        ending = b"\n" if line.endswith(b"\n") else b""
+                        line = b"data: " + json.dumps(
+                            _redact_json(value), separators=(",", ":"),
+                        ).encode() + ending
+                    except json.JSONDecodeError:
+                        pass
+                lines.append(line)
+            return b"".join(lines)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _REDACTED.encode()
+    return decoded
 
 
 @dataclass
@@ -45,27 +175,40 @@ class CapturedFlow:
     content_type: str | None
 
     def to_dict(self, *, include_bodies: bool = False) -> dict:
+        request_headers = _redact_headers(self.request_headers)
+        response_headers = _redact_headers(self.response_headers)
         data = {
             "id": self.id,
             "method": self.method,
-            "url": self.url,
+            "url": _redact_url(self.url),
             "host": self.host,
-            "path": self.path,
+            "path": _redact_url(self.path),
             "status_code": self.status_code,
-            "request_headers": self.request_headers,
+            "request_headers": request_headers,
             "request_body_len": len(self.request_body) if self.request_body else 0,
-            "response_headers": self.response_headers,
+            "response_headers": response_headers,
             "response_body_len": len(self.response_body) if self.response_body else 0,
             "timestamp": self.timestamp,
             "duration": self.duration,
             "content_type": self.content_type,
         }
         if include_bodies:
+            request_content_type = next(
+                (value for key, value in self.request_headers.items()
+                 if key.lower() == "content-type"),
+                None,
+            )
+            request_body = _redact_body(
+                self.request_body, self.request_headers, request_content_type,
+            )
+            response_body = _redact_body(
+                self.response_body, self.response_headers, self.content_type,
+            )
             data["request_body_base64"] = (
-                base64.b64encode(self.request_body).decode() if self.request_body else None
+                base64.b64encode(request_body).decode() if request_body else None
             )
             data["response_body_base64"] = (
-                base64.b64encode(self.response_body).decode() if self.response_body else None
+                base64.b64encode(response_body).decode() if response_body else None
             )
         return data
 
@@ -81,13 +224,14 @@ class CapturedWebSocketMessage:
     def to_dict(self, *, include_content: bool = False) -> dict:
         data = {
             "flow_id": self.flow_id,
-            "url": self.url,
+            "url": _redact_url(self.url),
             "direction": "client_to_server" if self.from_client else "server_to_client",
             "content_len": len(self.content),
             "timestamp": self.timestamp,
         }
         if include_content:
-            data["content_base64"] = base64.b64encode(self.content).decode()
+            content = _redact_body(self.content, None, None)
+            data["content_base64"] = base64.b64encode(content or b"").decode()
         return data
 
 
@@ -253,6 +397,7 @@ class ProxyServer:
         self._start_error = None
 
         def _run():
+            logging.getLogger("passlib.handlers.bcrypt").setLevel(logging.ERROR)
             from mitmproxy.options import Options
             from mitmproxy.tools.dump import DumpMaster
 
